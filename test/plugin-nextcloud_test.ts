@@ -12,9 +12,6 @@
 // - duplicate user/group create returns 400 instead of 409
 // - POST /Groups without externalId fails (plugin requires externalId)
 // - DELETE of a nonexistent group returns 500 instead of 404
-// - PATCH member removal silently fails: the DELETE body is sent as JSON
-//   (ncRequest only form-encodes POST/PUT/PATCH), so a form-urlencoded
-//   Nextcloud ignores the groupid and the member stays
 
 import { expect, test, describe, afterAll } from 'bun:test'
 import fs from 'node:fs'
@@ -362,6 +359,7 @@ describe('plugin-nextcloud', () => {
   })
 
   test('getGroups: list all groups', async () => {
+    resetMockState()
     const res = await scim('GET', '/Groups?startIndex=1&count=100')
     expect(res.status).toBe(200)
     expect(res.body.totalResults).toBe(2)
@@ -375,6 +373,7 @@ describe('plugin-nextcloud', () => {
   })
 
   test('getGroups: members returned when requested', async () => {
+    resetMockState()
     const res = await scim('GET', '/Groups?attributes=members')
     expect(res.status).toBe(200)
     const employees = res.body.Resources.find((g: any) => g.id === 'employees')
@@ -444,13 +443,11 @@ describe('plugin-nextcloud', () => {
       Operations: [{ op: 'remove', path: 'members', value: [{ value: 'bob' }] }],
     })
     expect(res2.status).toBe(204)
-    // BUG (current behavior): ncRequest form-encodes request bodies only for
-    // POST/PUT/PATCH, so the DELETE /users/<uid>/groups call carries its
-    // groupid as a JSON string without Content-Type. A form-urlencoded
-    // Nextcloud never sees the groupid, the member stays, and the gateway
-    // still reports 204 (silent failure). If the plugin is fixed to
-    // form-encode DELETE bodies too, expect members to equal ['alice'] here.
-    expect([...groups.get('staff')!.members].sort()).toEqual(['alice', 'bob'])
+    // the DELETE /users/<uid>/groups call must carry groupid as form data
+    const remove = recorded.find(r => r.method === 'DELETE' && r.path.endsWith('/ocs/v1.php/cloud/users/bob/groups'))
+    expect(remove).toBeDefined()
+    expect(remove!.form.groupid).toBe('staff')
+    expect([...groups.get('staff')!.members]).toEqual(['alice'])
   })
 
   test('modifyGroup: displayName rename applied only for UUID group ids', async () => {
@@ -609,11 +606,9 @@ describe('plugin-nextcloud (authentik-style requests)', () => {
     expect([...groups.get(authentikGroupUuid)!.members]).toEqual(['jdoe'])
   })
 
-  // BUG: member removal silently fails - the DELETE /users/<uid>/groups call
-  // carries groupid as a JSON string without Content-Type, so the (mocked,
-  // form-urlencoded) Nextcloud never applies it. authentik will believe the
-  // user was removed while Nextcloud keeps the membership.
-  test('authentik group membership remove via PATCH silently fails (known bug)', async () => {
+  // regression test: ncRequest must form-encode DELETE bodies too, otherwise
+  // Nextcloud never sees the groupid and the member silently stays
+  test('authentik group membership remove via PATCH', async () => {
     resetMockState()
     await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: 'jdoe', displayName: 'John Doe' })
     groups.set(authentikGroupUuid, { name: authentikGroupUuid, displayName: 'app-access', members: new Set(['jdoe']) })
@@ -623,8 +618,10 @@ describe('plugin-nextcloud (authentik-style requests)', () => {
       Operations: [{ op: 'remove', path: 'members', value: [{ value: 'jdoe' }] }],
     })
     expect(res.status).toBe(204)
-    // member must still be present; flip this when the DELETE body bug is fixed
-    expect([...groups.get(authentikGroupUuid)!.members]).toEqual(['jdoe'])
+    const remove = recorded.find(r => r.method === 'DELETE' && r.path.endsWith(`/ocs/v1.php/cloud/users/jdoe/groups`))
+    expect(remove).toBeDefined()
+    expect(remove!.form.groupid).toBe(authentikGroupUuid)
+    expect([...groups.get(authentikGroupUuid)!.members]).toEqual([])
   })
 
   test('authentik group rename via PATCH (UUID id)', async () => {

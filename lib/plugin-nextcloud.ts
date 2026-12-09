@@ -392,8 +392,9 @@ async function ncRequest(
     // Prepare request body
     let requestBody: Record<string, any> | string | null = body
     
-    // For POST/PUT with body, use form-urlencoded for Nextcloud OCS API
-    if (body && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
+    // For POST/PUT/PATCH/DELETE with body, use form-urlencoded for Nextcloud OCS API
+    // (DELETE with body is used for removing a user from a group: DELETE /users/<uid>/groups)
+    if (body && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')) {
       if (!headers['Content-Type']) {
         headers['Content-Type'] = 'application/x-www-form-urlencoded'
       }

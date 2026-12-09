@@ -1,0 +1,21 @@
+{
+  "name": "nextcloud-scimgateway-plugin",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "bun check"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  },
+  "dependencies": {
+    "scimgateway": "^6.3.2"
+  },
+  "trustedDependencies": [
+    "scimgateway"
+  ]
+}

@@ -1,0 +1,10 @@
+# scimgateway example plugins (recreated by postinstall on every install)
+plugin-api.json
+plugin-entra-id.json
+plugin-generic.json
+plugin-ldap.json
+plugin-loki.json
+plugin-mongodb.json
+plugin-mssql.json
+plugin-saphana.json
+plugin-soap.json

@@ -177,6 +177,56 @@ function elementList(value: any): string[] {
   return list.map((v: any) => String(v).trim()).filter((v: string) => v)
 }
 
+// Map an OCS failure (meta.statuscode + message) to the SCIM/HTTP status code
+// used in the gateway's err.name "#<code>" convention. OCS codes are ambiguous
+// across actions, so provisioningAction disambiguates the empty-message codes
+// Nextcloud uses for the membership/enable/delete endpoints (verified against
+// nextcloud/server provisioning_api sources v29-v32):
+//   createUser 102='User already exists', 104='Group ... does not exist'
+//   createGroup 102='group exists' | deleteGroup 101=missing, 102=backend refused
+//   addToGroup/removeFromGroup 101=no group, 102=group missing, 103=user missing
+//   setEnabled (disable/enable) 101=user missing, deleteUser 404=user missing
+function ocsErrorHttpCode(provisioningAction: ProvisioningAction, statuscode: number, message: string | null): number {
+  if (message) {
+    if (/does not exist|could not be found|not found/i.test(message)) return 404
+    if (/exists/i.test(message)) return 409
+  }
+  if (statuscode === 404 || statuscode === 998) return 404
+  if (statuscode === 401 || statuscode === 997) return 401
+  switch (provisioningAction) {
+    case 'createUser':
+    case 'createGroup':
+      if (statuscode === 102) return 409 // already exists
+      if (statuscode === 104 || statuscode === 109) return 404 // group does not exist
+      return 500
+    case 'deleteGroup':
+      if (statuscode === 101) return 404 // group does not exist
+      return 500
+    case 'disableUser':
+    case 'enableUser':
+      if (statuscode === 101) return 404 // user does not exist (or self)
+      return 500
+    case 'addUserToGroup':
+    case 'removeUserFromGroup':
+      if (statuscode === 102 || statuscode === 103) return 404 // group/user does not exist
+      if (statuscode === 104) return 403 // insufficient privileges
+      return 500
+    default:
+      return 500
+  }
+}
+
+// Error for an OCS failure, following the gateway convention of a "#<code>"
+// err.name suffix that is translated into the SCIM error status. The raw OCS
+// statuscode and mapped httpCode are attached for handler-level idempotency.
+function ocsError(httpCode: number, message: string, ocsStatuscode?: number): Error {
+  const err = new Error(message)
+  err.name = `Error#${httpCode}`
+  ;(err as any).httpCode = httpCode
+  ;(err as any).ocsStatuscode = ocsStatuscode
+  return err
+}
+
 /**
  * Parse OCS XML response to JSON
  * Nextcloud OCS responses are in XML format.
@@ -417,28 +467,16 @@ async function ncRequest(
         if (response.body.includes('<?xml') || response.body.includes('<ocs>')) {
           const parsed = parseOcsResponse(response.body)
           
-          // Check for OCS errors
-          // Nextcloud OCS status codes:
-          // 100 = ok/success, 101 = created, 999 = error
-          // The actual HTTP status code is what matters
-          if (response.statusCode >= 400) {
-            const errorMsg = parsed.message || `OCS error: ${parsed.status} (${parsed.statuscode})`
+          // OCS v1 failures arrive as HTTP 200 with meta.statuscode, or as HTTP >= 400.
+          // Throw in both cases so handlers only ever see successful responses.
+          // Note: OCS 101 is a failure for most actions (e.g. deleteGroup missing),
+          // which the old carve-out silently swallowed.
+          if (response.statusCode >= 400 || (parsed.status !== 'ok' && parsed.statuscode !== 100)) {
+            const httpCode = ocsErrorHttpCode(provisioningAction, parsed.statuscode, parsed.message)
+            const statusHint = getProvisioningStatusMessage(provisioningAction, parsed.statuscode, '')
+            const errorMsg = parsed.message || `OCS error: ${parsed.status} (${parsed.statuscode})` + (statusHint ? ` -- ${statusHint}` : '')
             scimgateway.logError(baseEntity, `${action} OCS error: ${errorMsg}`)
-            throw new Error(errorMsg)
-          }
-          
-          // For successful responses (2xx), check OCS status
-          if (response.statusCode >= 200 && response.statusCode < 300) {
-            if (parsed.status !== 'ok' && parsed.statuscode !== 100 && parsed.statuscode !== 101) {
-              // Nextcloud returns statuscode 101 for "created" and 100 for "ok"
-              // But also uses 101 for "user already exists" in some cases
-              // So we need to be careful
-              if (parsed.statuscode >= 200 || (parsed.status !== 'ok' && !parsed.message?.includes('created'))) {
-                const errorMsg = parsed.message || `OCS status error: ${parsed.status} (${parsed.statuscode}) -- ${getProvisioningStatusMessage(provisioningAction, parsed.statuscode)}`
-                scimgateway.logError(baseEntity, `${action} OCS status error: ${errorMsg}`)
-                throw new Error(errorMsg)
-              }
-            }
+            throw ocsError(httpCode, errorMsg, parsed.statuscode)
           }
           
           scimgateway.logDebug(baseEntity, `parsed response: ${JSON.stringify(parsed)}`)
@@ -448,31 +486,41 @@ async function ncRequest(
             body: parsed.data !== null && parsed.data !== undefined ? parsed.data : parsed
           }
         }
-        
-        // If not XML, return as-is (shouldn't happen with Nextcloud OCS)
-        return {
-          statusCode: response.statusCode,
-          statusMessage: response.statusMessage,
-          body: response.body
-        }
       }
-      
-      // If body is already parsed (object)
-      return {
-        statusCode: response.statusCode,
-        statusMessage: response.statusMessage,
-        body: response.body
-      }
+    }
+    
+    if (response.statusCode >= 400) {
+      // Non-XML error response (e.g. reverse proxy or maintenance page)
+      const msg = (response.body && typeof response.body === 'object' && response.body.message) || response.statusMessage || `HTTP ${response.statusCode}`
+      scimgateway.logError(baseEntity, `${action} error: ${msg}`)
+      throw ocsError(response.statusCode >= 500 ? 500 : response.statusCode, msg)
     }
     
     return {
       statusCode: response.statusCode,
       statusMessage: response.statusMessage,
-      body: null
+      body: response.body ?? null
     }
     
   } catch (err: any) {
     scimgateway.logError(baseEntity, `${action} error: ${err.message}`)
+    if (err?.httpCode !== undefined) throw err // already classified (ocsError)
+    // HelperRest.doRequest throws Error(JSON.stringify({statusCode, statusMessage, body}))
+    // for HTTP > 399, so endpoint errors are classified here from the OCS meta
+    // inside the response body (HTTP 200 + failure meta is classified above).
+    let helperResult: any = null
+    try { helperResult = JSON.parse(err.message) } catch (e) { void 0 }
+    if (helperResult && helperResult.statusCode !== undefined) {
+      const xml = typeof helperResult.body === 'string' && (helperResult.body.includes('<?xml') || helperResult.body.includes('<ocs>')) ? helperResult.body : null
+      if (xml) {
+        const parsed = parseOcsResponse(xml)
+        const httpCode = ocsErrorHttpCode(provisioningAction, parsed.statuscode, parsed.message)
+        const statusHint = getProvisioningStatusMessage(provisioningAction, parsed.statuscode, '')
+        const errorMsg = parsed.message || `OCS error: ${parsed.status} (${parsed.statuscode})` + (statusHint ? ` -- ${statusHint}` : '')
+        throw ocsError(httpCode, errorMsg, parsed.statuscode)
+      }
+      throw ocsError(helperResult.statusCode >= 500 ? 500 : helperResult.statusCode, helperResult.statusMessage || `HTTP ${helperResult.statusCode}`)
+    }
     throw new Error(`${action} error: ${err.message}`)
   }
 }
@@ -800,6 +848,7 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
     return ret
     
   } catch (err: any) {
+    if (err?.httpCode !== undefined) throw err // already classified by ncRequest
     throw new Error(`${action} error: ${err.message}`)
   }
 }
@@ -811,9 +860,12 @@ scimgateway.createUser = async (baseEntity: string, userObj: Record<string, any>
   const action = 'createUser'
   scimgateway.logDebug(baseEntity, `handling ${action} userObj=${JSON.stringify(userObj)} passThrough=${ctx ? 'true' : 'false'}`)
 
+  let userid = '' // hoisted for the catch block (idempotency logging)
+
   try {
     // Convert SCIM user to Nextcloud format
     const ncUser = scimToNcUser(userObj, baseEntity)
+    userid = ncUser.userid
     
     // Prepare request body for Nextcloud
     // Required: userid
@@ -856,27 +908,19 @@ scimgateway.createUser = async (baseEntity: string, userObj: Record<string, any>
     
     scimgateway.logDebug(baseEntity, `${action}: creating user with body=${JSON.stringify(body)}`)
     
-    const response = await ncRequest(baseEntity, 'POST', '/users', body, "createUser", ctx)
-    
-    // Check for specific Nextcloud errors
-    if (response.statusCode >= 400) {
-      const errorMsg = response.body?.message || response.statusMessage
-      
-      // Check if user already exists
-      if (errorMsg && (errorMsg.includes('already exists') || errorMsg.includes('exist'))) {
-        scimgateway.logWarn(baseEntity, `${action}: user ${ncUser.userid} already exists`)
-        // Return success for idempotent operations
-        return null
-      }
-      
-      throw new Error(`${errorMsg || response.statusMessage} - ${JSON.stringify(response.body)}`)
-    }
+    await ncRequest(baseEntity, 'POST', '/users', body, "createUser", ctx)
     
     scimgateway.logInfo(baseEntity, `${action}: successfully created user ${ncUser.userid}`)
     return null
     
   } catch (err: any) {
-    throw new Error(`${action} error: ${err.message}`)
+    if (err?.ocsStatuscode === 102) {
+      // Nextcloud OCS 102 "User already exists" - idempotent success for
+      // provisioning retries (IdPs re-send creates)
+      scimgateway.logWarn(baseEntity, `${action}: user ${userid} already exists, treating as success`)
+      return null
+    }
+    throw err
   }
 }
 
@@ -892,23 +936,19 @@ scimgateway.deleteUser = async (baseEntity: string, id: string,  ctx: undefined 
     // This prevents data loss and allows for user reactivation
     // Nextcloud OCS API: PUT /ocs/v1.php/cloud/users/{userid} with enabled=false
     
-    const response = await ncRequest(baseEntity, 'PUT', `/users/${encodeURIComponent(id)}/disable`, {}, "disableUser", ctx)
-    
-    if (response.statusCode >= 400) {
-      // Check if user doesn't exist (Nextcloud returns 101 for non-existent user)
-      if (response.body && (response.body.statuscode === 101 || response.body.message?.includes('does not exist'))) {
-        // User already doesn't exist - return success for idempotent operation
-        scimgateway.logWarn(baseEntity, `${action}: user ${id} does not exist, treating as success`)
-        return null
-      }
-      throw new Error(`${response.statusMessage} - ${JSON.stringify(response.body)}`)
-    }
+    await ncRequest(baseEntity, 'PUT', `/users/${encodeURIComponent(id)}/disable`, {}, "disableUser", ctx)
     
     scimgateway.logInfo(baseEntity, `${action}: successfully DEACTIVATED (not deleted) user ${id}`)
     return null
     
   } catch (err: any) {
-    throw new Error(`${action} error: ${err.message}`)
+    // Nextcloud reports a missing user on disable as OCS 101 (empty message,
+    // setEnabled) or 404 depending on version - idempotent success either way
+    if (err?.httpCode === 404 || err?.ocsStatuscode === 101) {
+      scimgateway.logWarn(baseEntity, `${action}: user ${id} does not exist, treating as success`)
+      return null
+    }
+    throw err
   }
 }
 
@@ -966,6 +1006,7 @@ scimgateway.modifyUser = async (baseEntity: string, id: string, attrObj: Record<
     return null
     
   } catch (err: any) {
+    if (err?.httpCode !== undefined) throw err // already classified by ncRequest
     throw new Error(`${action} error: ${err.message}`)
   }
 }
@@ -1082,6 +1123,7 @@ scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, 
     return ret
     
   } catch (err: any) {
+    if (err?.httpCode !== undefined) throw err // already classified by ncRequest
     throw new Error(`${action} error: ${err.message}`)
   }
 }
@@ -1093,11 +1135,13 @@ scimgateway.createGroup = async (baseEntity: string, groupObj: Record<string, an
   const action = 'createGroup'
   scimgateway.logDebug(baseEntity, `handling ${action} groupObj=${JSON.stringify(groupObj)} passThrough=${ctx ? 'true' : 'false'}`)
 
+  let groupId = '' // hoisted for the catch block (idempotency logging)
+
   try {
     // Get group ID from displayName or externalId
-    const groupId = groupObj.externalId
-    
-    const displayName =groupObj.displayName
+    groupId = groupObj.externalId
+
+    const displayName = groupObj.displayName
     
     if (!groupId || !displayName) {
       throw new Error(`${action}: no displayName and  externalId provided for group creation`)
@@ -1105,16 +1149,7 @@ scimgateway.createGroup = async (baseEntity: string, groupObj: Record<string, an
     
     // Create the group
     const body = { groupid: groupId }
-    const response = await ncRequest(baseEntity, 'POST', '/groups', body, "createGroup", ctx)
-    
-    if (response.statusCode >= 400) {
-      // Check if group already exists
-      if (response.body && (response.body.statuscode === 101 || response.body.message?.includes('already exists'))) {
-        scimgateway.logWarn(baseEntity, `${action}: group ${groupId} already exists`)
-        return null
-      }
-      throw new Error(`${response.statusMessage} - ${JSON.stringify(response.body)}`)
-    }
+    await ncRequest(baseEntity, 'POST', '/groups', body, "createGroup", ctx)
 
     // Modify group name
     scimgateway.modifyGroup(baseEntity, groupId, {displayName: displayName}, ctx)
@@ -1132,7 +1167,12 @@ scimgateway.createGroup = async (baseEntity: string, groupObj: Record<string, an
     return {id: groupId}
     
   } catch (err: any) {
-    throw new Error(`${action} error: ${err.message}`)
+    if (err?.ocsStatuscode === 102) {
+      // Nextcloud OCS 102 "group exists" - idempotent success for provisioning retries
+      scimgateway.logWarn(baseEntity, `${action}: group ${groupId} already exists, treating as success`)
+      return null
+    }
+    throw err
   }
 }
 
@@ -1144,21 +1184,18 @@ scimgateway.deleteGroup = async (baseEntity: string, id: string,  ctx: undefined
   scimgateway.logDebug(baseEntity, `handling ${action} id=${id} passThrough=${ctx ? 'true' : 'false'}`)
 
   try {
-    const response = await ncRequest(baseEntity, 'DELETE', `/groups/${encodeURIComponent(id)}`, null, "deleteGroup", ctx)
-    
-    if (response.statusCode >= 400) {
-      // Check if group doesn't exist
-      if (response.body && (response.body.statuscode === 101 || response.body.message?.includes('does not exist'))) {
-        return null
-      }
-      throw new Error(`${response.statusMessage} - ${JSON.stringify(response.body)}`)
-    }
+    await ncRequest(baseEntity, 'DELETE', `/groups/${encodeURIComponent(id)}`, null, "deleteGroup", ctx)
     
     scimgateway.logInfo(baseEntity, `${action}: successfully deleted group ${id}`)
     return null
     
   } catch (err: any) {
-    throw new Error(`${action} error: ${err.message}`)
+    if (err?.httpCode === 404) {
+      // Nextcloud OCS 101 (empty message) for a missing group - idempotent success
+      scimgateway.logWarn(baseEntity, `${action}: group ${id} does not exist, treating as success`)
+      return null
+    }
+    throw err
   }
 }
 
@@ -1202,6 +1239,7 @@ scimgateway.modifyGroup = async (baseEntity: string, id: string, attrObj: Record
     return null
     
   } catch (err: any) {
+    if (err?.httpCode !== undefined) throw err // already classified by ncRequest
     throw new Error(`${action} error: ${err.message}`)
   }
 }

@@ -9,11 +9,13 @@
 // - emails are synced (create/read/update) so Nextcloud can send notifications;
 //   a dummy password is sent on createUser, with a dummy email fallback only
 //   when the IdP sends none
+// - duplicate user/group create and DELETE of a nonexistent group are
+//   idempotent successes (endpoint "already exists"/"does not exist" failures
+//   are caught); other endpoint failures map to SCIM status codes (404/409/500)
+//   via the gateway's err.name "#<code>" convention
 //
-// Known deviations from the SCIM contract, asserted here as current behavior:
-// - duplicate user/group create returns 400 instead of 409
+// Known deviation from the SCIM contract, asserted here as current behavior:
 // - POST /Groups without externalId fails (plugin requires externalId)
-// - DELETE of a nonexistent group returns 500 instead of 404
 
 import { expect, test, describe, afterAll } from 'bun:test'
 import fs from 'node:fs'
@@ -356,13 +358,11 @@ describe('plugin-nextcloud', () => {
     expect(create!.form.email).toBe('work@example.com')
   })
 
-  // DEVIATION: SCIM (and IdPs like Entra/Okta) expect 409 on duplicate create.
-  // The plugin's own "already exists" handling is unreachable because ncRequest
-  // throws on any HTTP >= 400, so the gateway reports a generic 400.
-  test('createUser: duplicate user fails (currently 400, contract expects 409)', async () => {
+  // Duplicate create is idempotent: the plugin catches Nextcloud OCS 102
+  // ("User already exists") and reports success, so IdP retries don't error.
+  test('createUser: duplicate user is idempotent success (contract: no 409 to IdP retries)', async () => {
     const res = await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: 'alice' })
-    expect(res.status).toBe(400)
-    expect(res.body.detail).toContain('already exists')
+    expect(res.status).toBe(201)
   })
 
   test('modifyUser: displayName update uses OCS key/value edit', async () => {
@@ -490,15 +490,15 @@ describe('plugin-nextcloud', () => {
 
   // DEVIATION 1: the plugin requires externalId - POST /Groups with only
   // displayName fails with 400 "no displayName and externalId provided".
-  // DEVIATION 2: duplicate group create returns 400 instead of SCIM 409.
-  test('createGroup: without externalId fails / duplicate fails (contract expects 409)', async () => {
+  // Duplicate create is idempotent: OCS 102 ("group exists") is caught and
+  // reported as success so IdP retries don't error.
+  test('createGroup: without externalId fails / duplicate is idempotent success', async () => {
     const noExternalId = await scim('POST', '/Groups', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'], displayName: 'solo' })
     expect(noExternalId.status).toBe(400)
     expect(noExternalId.body.detail).toContain('externalId')
 
     const duplicate = await scim('POST', '/Groups', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'], displayName: 'staff', externalId: 'staff' })
-    expect(duplicate.status).toBe(400)
-    expect(duplicate.body.detail).toContain('already exists')
+    expect(duplicate.status).toBe(201)
   })
 
   test('modifyGroup: add and remove member on a non-UUID group', async () => {
@@ -551,12 +551,11 @@ describe('plugin-nextcloud', () => {
     expect(groups.has('staff')).toBe(false)
   })
 
-  // DEVIATION: the plugin does not pre-check group existence, so the endpoint
-  // error surfaces as 500; SCIM contract expects 404.
-  test('deleteGroup: unknown group fails (currently 500, contract expects 404)', async () => {
+  // Deleting an unknown group is idempotent: the endpoint's "does not exist"
+  // failure (OCS 101) is caught and reported as success.
+  test('deleteGroup: unknown group is idempotent success (SCIM 204)', async () => {
     const res = await scim('DELETE', '/Groups/ghost')
-    expect(res.status).toBe(500)
-    expect(res.body.detail).toContain('does not exist')
+    expect(res.status).toBe(204)
   })
 })
 

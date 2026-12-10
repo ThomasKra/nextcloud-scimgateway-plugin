@@ -204,7 +204,14 @@ const config = JSON.parse(fs.readFileSync(path.join(repoDir, 'config', 'plugin-n
 config.scimgateway.port = pluginPort
 config.scimgateway.log.loglevel.file = 'off'
 config.scimgateway.log.loglevel.console = 'off'
+// shipped config uses process.env.* references (bearer auth, no basic); the test
+// copy uses literal values instead
+config.scimgateway.auth.basic[0].username = 'gwadmin'
+config.scimgateway.auth.basic[0].password = 'password'
+config.scimgateway.auth.bearerToken[0].token = null
 config.endpoint.entity.undefined.connection.baseUrls = [`http://localhost:${mockPort}`]
+config.endpoint.entity.undefined.connection.auth.options.username = 'ncadmin'
+config.endpoint.entity.undefined.connection.auth.options.password = 'app-token-here'
 fs.writeFileSync(configFile, JSON.stringify(config, null, 2))
 
 const mock = startMockApi()

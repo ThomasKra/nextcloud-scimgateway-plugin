@@ -40,14 +40,16 @@ idempotently ("already exists" is not an error).
 
 `config/plugin-nextcloud.json` has two sections:
 
-- `scimgateway` — gateway core: port, gateway authentication (`auth.basic` etc.),
-  logging. The IdP (Entra ID, Okta, Authentik, ...) authenticates against this.
+- `scimgateway` — gateway core: port, gateway authentication (bearer token via
+  `auth.bearerToken`; basic auth is disabled), logging. The IdP (Entra ID, Okta,
+  Authentik, ...) authenticates against this.
 - `endpoint` — the Nextcloud endpoint: `entity.<name>.connection` (basic auth with
   `username:app-token` against the first configured base URL) and `map`, which
   translates SCIM attribute names to the plugin's Nextcloud fields. `entity."undefined"`
   is the default entity used when the request URL has no tenant segment.
 
-Complete example (as shipped in `config/plugin-nextcloud.json`, secrets replaced):
+Complete example (as shipped in `config/plugin-nextcloud.json`; secrets, base URL and
+log level come from environment variables, see [Docker Compose](#docker-compose)):
 
 ```json
 {
@@ -64,8 +66,8 @@ Complete example (as shipped in `config/plugin-nextcloud.json`, secrets replaced
     },
     "log": {
       "loglevel": {
-        "file": "debug",
-        "console": "debug"
+        "file": "process.env.SCIMGATEWAY_LOGLEVEL",
+        "console": "process.env.SCIMGATEWAY_LOGLEVEL"
       },
       "logDirectory": null,
       "customMasking": null,
@@ -77,14 +79,14 @@ Complete example (as shipped in `config/plugin-nextcloud.json`, secrets replaced
       "basic": [
         {
           "username": "gwadmin",
-          "password": "<gateway-password>",
+          "password": null,
           "readOnly": false,
           "baseEntities": []
         }
       ],
       "bearerToken": [
         {
-          "token": null,
+          "token": "process.env.SCIMGATEWAY_BEARER_TOKEN",
           "readOnly": false,
           "baseEntities": []
         }
@@ -157,13 +159,13 @@ Complete example (as shipped in `config/plugin-nextcloud.json`, secrets replaced
         "scimVersion": "2.0",
         "connection": {
           "baseUrls": [
-            "https://nextcloud.example.com"
+            "process.env.NEXTCLOUD_BASE_URL"
           ],
           "auth": {
             "type": "basic",
             "options": {
-              "username": "ncadmin",
-              "password": "<nextcloud-app-token>"
+              "username": "process.env.NEXTCLOUD_ADMIN_USERNAME",
+              "password": "process.env.NEXTCLOUD_APP_TOKEN"
             }
           },
           "options": {
@@ -229,8 +231,8 @@ bun lib/plugin-nextcloud.ts   # single plugin (default port 8887)
 Quick checks:
 
 ```bash
-curl -u gwadmin:password http://localhost:8887/ping
-curl -u gwadmin:password http://localhost:8887/Users
+curl http://localhost:8887/ping
+curl -H "Authorization: Bearer <token>" http://localhost:8887/Users
 ```
 
 ## Testing
@@ -262,6 +264,36 @@ docker run -d -p 8887:8887 \
 ```
 
 Configuration (including secrets) is mounted at runtime, never baked into the image.
+
+### Docker Compose
+
+The `docker/` folder contains an example `docker-compose.yml`. Secrets, the Nextcloud
+base URL and the log level are passed as environment variables; the config file reads
+them through `process.env.*` references, so nothing sensitive is stored on disk:
+
+```bash
+cd docker
+cp .env.example .env   # fill in your values, never commit .env
+docker compose up -d
+```
+
+| Variable | Used for |
+| --- | --- |
+| `SCIMGATEWAY_BEARER_TOKEN` | Token SCIM clients must send as `Authorization: Bearer <token>`. Basic auth is disabled in the shipped config |
+| `NEXTCLOUD_BASE_URL` | Nextcloud base URL (`endpoint...connection.baseUrls[0]`) |
+| `NEXTCLOUD_ADMIN_USERNAME` | Nextcloud admin user used by the endpoint connection |
+| `NEXTCLOUD_APP_TOKEN` | Nextcloud app token used by the endpoint connection |
+| `SCIMGATEWAY_LOGLEVEL` | Log level for file and console output: `off`, `debug`, `info`, `warn`, `error` |
+| `SEED` (optional) | Encryption seed, only needed if cleartext secrets are ever written into the config file |
+
+Notes:
+
+- A missing environment variable is a startup error, not a silent fallback — a typo
+  in `.env` stops the container instead of running with a wrong value.
+- `/ping` is a health check and intentionally unauthenticated; all SCIM endpoints
+  require the bearer token.
+- The compose file mounts `../config` into the container. The gateway listens on
+  port 8887.
 
 ## CI
 

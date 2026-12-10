@@ -263,6 +263,18 @@ describe('plugin-nextcloud', () => {
     expect(alice.active).toBe(true)
   })
 
+  // N+1 avoidance: an IdP that restricts attributes to userName (plus the
+  // gateway's implicit id) must not trigger one GET /users/<uid> per user
+  test('getUsers: attributes=userName skips per-user detail requests', async () => {
+    resetMockState()
+    const res = await scim('GET', '/Users?attributes=userName')
+    expect(res.status).toBe(200)
+    expect(res.body.totalResults).toBe(2)
+    expect(res.body.Resources.map((u: any) => u.userName).sort()).toEqual(['alice', 'bob'])
+    const detailGets = recorded.filter(r => r.method === 'GET' && /^\/ocs\/v1\.php\/cloud\/users\/[^/]+$/.test(r.path))
+    expect(detailGets.length).toBe(0)
+  })
+
   test('getUsers: unique lookup by id', async () => {
     const res = await scim('GET', '/Users/alice')
     expect(res.status).toBe(200)

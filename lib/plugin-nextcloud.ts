@@ -539,22 +539,44 @@ function extractScimEmail(emails: any): string | undefined {
   return chosen ? chosen.value.trim() : undefined
 }
 
-// Fetch details for a list of Nextcloud usernames in parallel
+// Run an async mapper over items with bounded concurrency (batches of 10).
+// OCS v1 has no batch endpoints, so a SCIM list request costs one detail
+// request per resource; batching keeps the request burst small enough not
+// to starve the Nextcloud PHP worker pool.
+const REQUEST_BATCH_SIZE = 10
+
+async function mapBounded<T, R>(items: T[], mapper: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = []
+  for (let i = 0; i < items.length; i += REQUEST_BATCH_SIZE) {
+    results.push(...await Promise.all(items.slice(i, i + REQUEST_BATCH_SIZE).map(mapper)))
+  }
+  return results
+}
+
+// Fetch details for a list of Nextcloud usernames with bounded concurrency
 async function fetchUserDetails(baseEntity: string, usernames: string[], ctx?: any): Promise<any[]> {
-  const userPromises = usernames.map(async (username: string) => {
+  return mapBounded(usernames, async (username: string) => {
     const userResponse = await ncRequest(baseEntity, 'GET', `/users/${encodeURIComponent(username)}`, null, "getUser", ctx)
     return userResponse.body
   })
-  return Promise.all(userPromises)
 }
 
-// Fetch the user list for a path (plain list or search result) and hydrate user details
-async function fetchUserList(baseEntity: string, path: string, ctx?: any): Promise<any[]> {
-  const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
-  if (response.body && response.body.users) {
-    return fetchUserDetails(baseEntity, response.body.users, ctx)
-  }
-  return []
+// Detail attributes that hydrating a user (GET /users/<uid>) provides. When
+// the IdP restricted the SCIM attributes list and none of these are among
+// them, listing the userids is enough and the per-user detail requests are
+// skipped entirely. An empty attributes list means "no restriction", so
+// details are always fetched then (the gateway also uses [] internally).
+const DETAIL_ATTRIBUTES = ['active', 'displayName', 'name', 'emails', 'email', 'quota']
+
+function needsUserDetails(attributes: string[]): boolean {
+  return attributes.length === 0 || attributes.some(a => DETAIL_ATTRIBUTES.includes(a))
+}
+
+// Resolve a list of Nextcloud userids to user objects, hydrating details
+// only when the requested SCIM attributes need them
+async function resolveNcUsers(baseEntity: string, userids: string[], attributes: string[], ctx?: any): Promise<any[]> {
+  if (!needsUserDetails(attributes)) return userids.map((userid: string) => ({ id: userid }))
+  return fetchUserDetails(baseEntity, userids, ctx)
 }
 
 // Fetch the group id list for a path (plain list or search result)
@@ -597,7 +619,12 @@ function ncUserToScim(ncUser: any, baseEntity: string): any {
   const scimUser: any = {
     id: ncUser.id || ncUser.userid,
     userName: ncUser.id || ncUser.userid,
-    active: ncUser.enabled !== false,
+  }
+  // Only report active when the endpoint told us (details were hydrated);
+  // a minimal userid-only resource must not claim active=true for a user
+  // whose enabled state was never fetched
+  if (ncUser.enabled !== undefined) {
+    scimUser.active = ncUser.enabled !== false
   }
   
   // Map displayName
@@ -797,7 +824,7 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
         
         const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
         if (response.body && response.body.users) {
-          ncUsers = await fetchUserDetails(baseEntity, response.body.users, ctx)
+          ncUsers = await resolveNcUsers(baseEntity, response.body.users, attributes, ctx)
         }
         totalResults = ncUsers.length
       } else {
@@ -806,7 +833,7 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
         
         const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
         if (response.body && response.body.users) {
-          ncUsers = await fetchUserDetails(baseEntity, response.body.users, ctx)
+          ncUsers = await resolveNcUsers(baseEntity, response.body.users, attributes, ctx)
         }
         totalResults = ncUsers.length
       }
@@ -818,7 +845,7 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
 
       const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
       if (response.body && response.body.users) {
-        ncUsers = await fetchUserDetails(baseEntity, response.body.users, ctx)
+        ncUsers = await resolveNcUsers(baseEntity, response.body.users, attributes, ctx)
       }
       totalResults = ncUsers.length
     } else {
@@ -827,7 +854,7 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
 
       const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
       if (response.body && response.body.users) {
-        ncUsers = await fetchUserDetails(baseEntity, response.body.users, ctx)
+        ncUsers = await resolveNcUsers(baseEntity, response.body.users, attributes, ctx)
       }
       totalResults = ncUsers.length
     }
@@ -1054,14 +1081,14 @@ scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, 
         // First, get all groups
         ncGroups = await fetchGroupIds(baseEntity, '/groups', ctx)
         
-        // Filter groups where user is a member
+        // Filter groups where user is a member (bounded-concurrency lookups)
         const groupsWithUser: string[] = []
-        for (const groupId of ncGroups) {
+        await mapBounded(ncGroups, async (groupId: string) => {
           const groupResponse = await ncRequest(baseEntity, 'GET', `/groups/${encodeURIComponent(groupId)}`, null, "getGroup", ctx)
           if (groupResponse.body && groupResponse.body.users && groupResponse.body.users.includes(userId)) {
             groupsWithUser.push(groupId)
           }
-        }
+        })
         ncGroups = groupsWithUser
         totalResults = ncGroups.length
       } else {
@@ -1090,9 +1117,8 @@ scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, 
     }
 
     // Convert Nextcloud groups to SCIM format
-    // Get members for each group if needed
-    const scimGroups: any[] = []
-    for (const groupId of ncGroups) {
+    // Get members for each group if needed (bounded-concurrency lookups)
+    const scimGroups: any[] = await mapBounded(ncGroups, async (groupId: string) => {
       let members: string[] = []
       let displayname: string | undefined
 
@@ -1112,8 +1138,8 @@ scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, 
         }
       }
 
-      scimGroups.push(ncGroupToScim(groupId, members, displayname))
-    }
+      return ncGroupToScim(groupId, members, displayname)
+    })
     
     // Apply pagination
     applyPagination(ret, scimGroups, totalResults, targetStartIndex, targetCount)

@@ -348,13 +348,8 @@ async function ncRequest(
     // Build full URL - baseUrl is now clean (without OCS path), path starts with /
     const baseUrl = getBaseUrl(baseEntity)
     
-    // Add authentication to URL if credentials are available
-    let fullUrl = baseUrl
-    /* if (username && password) {
-      // Insert username:password@ before the host
-      fullUrl = baseUrl.replace(/^(https?:\/\/)/, `$1${username}:${password}@`)
-    } */
-    fullUrl += 'ocs/v1.php/cloud' + path
+    // Build full URL - baseUrl is clean (without OCS path), path starts with /
+    let fullUrl = baseUrl + 'ocs/v1.php/cloud' + path
     
     // Build headers - OCS-APIRequest is MANDATORY for all Nextcloud OCS requests
     let headers: Record<string, string> = {
@@ -399,9 +394,8 @@ async function ncRequest(
     }
     options.headers = headers
     
-    // Log URL without credentials for security
-    const safeUrl = fullUrl.replace(/:\/[^@]+@/, ':****:****@')
-    scimgateway.logDebug(baseEntity, `request: ${method} ${safeUrl}`)
+    // Log the request (credentials are sent via the Authorization header, not the URL)
+    scimgateway.logDebug(baseEntity, `request: ${method} ${fullUrl}`)
     if (body) {
       scimgateway.logDebug(baseEntity, `request body: ${JSON.stringify(body)}`)
     }

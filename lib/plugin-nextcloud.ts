@@ -677,6 +677,40 @@ function scimToNcUser(scimUser: any, baseEntity: string): Record<string, any> {
   return ncUser
 }
 
+
+// createRandomPassword generates a random password containing lower, upper,
+// numeric and special characters. Local copy of the gateway-internal helper
+// in scimgateway/lib/utils.ts of the same name, which is not re-exported
+// through the package index.
+const createRandomPassword = function (len: number, ...set: string[]) {
+  const gen = (min: number, max: number) => max++ && [...Array(max - min)].map((s, i) => String.fromCharCode(min + i))
+  const sets = {
+    num: gen(48, 57),
+    alphaLower: gen(97, 122),
+    alphaUpper: gen(65, 90),
+    special: [...'~!@#$%^&*()_+-=[]{}|;:\'",./<>?'],
+  }
+  function* iter(len: number, set: any) {
+    if (set.length < 1) { set = Object.values(sets).flat() }
+    for (let i = 0; i < len; i++) { yield set[Math.random() * set.length | 0] }
+  }
+  let res
+  if (len > 3 && set.length === 0) { // ensure all variants are included: lower, upper, numeric and special
+    res = Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(len, set)
+    let pos = Math.random() * len | 0
+    if (pos > len - 4) pos = len - 4
+    res = res.split('')
+    res.splice(pos, 1, Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(1, sets.num))
+    res.splice(pos + 1, 1, Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(1, sets.alphaUpper))
+    res.splice(pos + 2, 1, Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(1, sets.special))
+    res.splice(pos + 3, 1, Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(1, sets.alphaLower))
+    res = res.join('')
+  } else {
+    res = Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(len, set)
+  }
+  return res
+}
+
 // =================================================================================
 // SCIM Methods Implementation
 // =================================================================================
@@ -809,35 +843,7 @@ scimgateway.createUser = async (baseEntity: string, userObj: Record<string, any>
     //
     // We generate a random password that will never be used.
 
-    const createRandomPassword = function (len: number, ...set: string[]) {
-      const gen = (min: number, max: number) => max++ && [...Array(max - min)].map((s, i) => String.fromCharCode(min + i))
-      const sets = {
-        num: gen(48, 57),
-        alphaLower: gen(97, 122),
-        alphaUpper: gen(65, 90),
-        special: [...'~!@#$%^&*()_+-=[]{}|;:\'",./<>?'],
-      }
-      function* iter(len: number, set: any) {
-        if (set.length < 1) { set = Object.values(sets).flat() }
-        for (let i = 0; i < len; i++) { yield set[Math.random() * set.length | 0] }
-      }
-      let res
-      if (len > 3 && set.length === 0) { // ensure all variants are included: lower, upper, numeric and special
-        res = Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(len, set)
-        let pos = Math.random() * len | 0
-        if (pos > len - 4) pos = len - 4
-        res = res.split('')
-        res.splice(pos, 1, Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(1, sets.num))
-        res.splice(pos + 1, 1, Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(1, sets.alphaUpper))
-        res.splice(pos + 2, 1, Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(1, sets.special))
-        res.splice(pos + 3, 1, Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(1, sets.alphaLower))
-        res = res.join('')
-      } else {
-        res = Object.assign((len: number, set: any) => [...iter(len, set.flat())].join(''), sets)(len, set)
-      }
-      return res
-    }
-    body.password = createRandomPassword(32) //scimgateway.generateRandomPassword(32)
+    body.password = createRandomPassword(32)
 
     
     // Provide the real SCIM email so Nextcloud can deliver notifications

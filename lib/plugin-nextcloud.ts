@@ -29,14 +29,6 @@ scimgateway.authPassThroughAllowed = false
 scimgateway.pluginAndOrFilterEnabled = false
 // end - mandatory plugin initialization
 
-// =================================================================================
-// XML Parser Library - using fast-xml-parser (downloaded from unpkg.com)
-// =================================================================================
-
-const { XMLParser } = require('./fast-xml-parser.js');
-const parser = new XMLParser();
-
-
 type ProvisioningAction =
   | "getUser"
   | "createUser"
@@ -230,7 +222,9 @@ function ocsError(httpCode: number, message: string, ocsStatuscode?: number): Er
 /**
  * Parse OCS XML response to JSON
  * Nextcloud OCS responses are in XML format.
- * Uses fast-xml-parser library for robust XML parsing.
+ * Uses the XML parser built into the Bun runtime (Bun.XML.parse); its output
+ * shape matches fast-xml-parser's defaults (repeated children become arrays,
+ * scalars stay strings). Requires the Bun runtime.
  */
 function parseOcsResponse(xmlString: string): { status: string; statuscode: number; message: string | null; data: any } {
   const result: { status: string; statuscode: number; message: string | null; data: any } = {
@@ -241,8 +235,8 @@ function parseOcsResponse(xmlString: string): { status: string; statuscode: numb
   }
   
   try {
-    // Parse XML to JavaScript object using fast-xml-parser
-    const parsed = parser.parse(xmlString);
+    // Parse XML to a JavaScript object (Bun's native parser)
+    const parsed: any = Bun.XML.parse(xmlString)
     
     scimgateway.logDebug('parseOcsResponse', `Parsed XML structure: ${JSON.stringify(parsed)}`)
     

@@ -191,8 +191,6 @@ fs.rmSync(tmpDir, { recursive: true, force: true })
 fs.mkdirSync(path.dirname(pluginFile), { recursive: true })
 fs.mkdirSync(path.dirname(configFile), { recursive: true })
 fs.copyFileSync(path.join(repoDir, 'lib', 'plugin-nextcloud.ts'), pluginFile)
-// the plugin loads ./fast-xml-parser.js relative to its own file
-fs.copyFileSync(path.join(repoDir, 'lib', 'fast-xml-parser.js'), path.join(tmpDir, 'lib', 'fast-xml-parser.js'))
 const config = JSON.parse(fs.readFileSync(path.join(repoDir, 'config', 'plugin-nextcloud.json'), 'utf-8'))
 config.scimgateway.port = pluginPort
 config.scimgateway.log.loglevel.file = 'off'

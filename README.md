@@ -42,30 +42,181 @@ idempotently ("already exists" is not an error).
 
 - `scimgateway` — gateway core: port, gateway authentication (`auth.basic` etc.),
   logging. The IdP (Entra ID, Okta, Authentik, ...) authenticates against this.
-- `entity.<name>.connection` — the Nextcloud endpoint. The plugin uses basic auth
-  with `username:app-token` against the first configured base URL:
+- `endpoint` — the Nextcloud endpoint: `entity.<name>.connection` (basic auth with
+  `username:app-token` against the first configured base URL) and `map`, which
+  translates SCIM attribute names to the plugin's Nextcloud fields. `entity."undefined"`
+  is the default entity used when the request URL has no tenant segment.
+
+Complete example (as shipped in `config/plugin-nextcloud.json`, secrets replaced):
 
 ```json
 {
-  "entity": {
-    "undefined": {
-      "connection": {
-        "baseUrls": ["https://cloud.example.com"],
-        "auth": {
-          "type": "basic",
+  "scimgateway": {
+    "port": 8887,
+    "localhostonly": false,
+    "chainingBaseUrl": null,
+    "scim": {
+      "version": "2.0",
+      "skipTypeConvert": false,
+      "skipMetaLocation": false,
+      "groupMemberOfUser": false,
+      "usePutSoftSync": false
+    },
+    "log": {
+      "loglevel": {
+        "file": "debug",
+        "console": "debug"
+      },
+      "logDirectory": null,
+      "customMasking": null,
+      "colorize": true,
+      "maxSize": 20,
+      "maxFiles": 5
+    },
+    "auth": {
+      "basic": [
+        {
+          "username": "gwadmin",
+          "password": "<gateway-password>",
+          "readOnly": false,
+          "baseEntities": []
+        }
+      ],
+      "bearerToken": [
+        {
+          "token": null,
+          "readOnly": false,
+          "baseEntities": []
+        }
+      ],
+      "bearerJwt": [
+        {
+          "secret": null,
+          "publicKey": null,
+          "wellKnownUri": null,
+          "azureTenantId": null,
           "options": {
-            "username": "admin",
-            "password": "<app-token>"
+            "issuer": null
+          },
+          "readOnly": false,
+          "baseEntities": []
+        }
+      ],
+      "bearerOAuth": [
+        {
+          "clientId": null,
+          "clientSecret": null,
+          "readOnly": false,
+          "baseEntities": []
+        }
+      ],
+      "passThrough": {
+        "enabled": false,
+        "readOnly": false,
+        "baseEntities": []
+      }
+    },
+    "certificate": {
+      "key": null,
+      "cert": null,
+      "ca": null,
+      "pfx": {
+        "bundle": null,
+        "password": null
+      }
+    },
+    "ipAllowList": [],
+    "email": {
+      "auth": {
+        "type": "smtp",
+        "options": {
+          "host": null,
+          "port": null,
+          "username": null,
+          "password": null
+        }
+      },
+      "emailOnError": {
+        "enabled": false,
+        "from": null,
+        "to": null,
+        "cc": null,
+        "subject": null,
+        "sendInterval": 15
+      }
+    },
+    "azureRelay": {
+      "enabled": false,
+      "connectionUrl": null,
+      "apiKey": null
+    }
+  },
+  "endpoint": {
+    "entity": {
+      "undefined": {
+        "scimVersion": "2.0",
+        "connection": {
+          "baseUrls": [
+            "https://nextcloud.example.com"
+          ],
+          "auth": {
+            "type": "basic",
+            "options": {
+              "username": "ncadmin",
+              "password": "<nextcloud-app-token>"
+            }
+          },
+          "options": {
+            "headers": {
+              "OCS-APIRequest": "true",
+              "Accept": "application/xml"
+            },
+            "tls": {
+              "rejectUnauthorized": true,
+              "ca": null
+            }
+          },
+          "proxy": {
+            "host": null,
+            "username": null,
+            "password": null
           }
         }
+      }
+    },
+    "map": {
+      "group": {
+        "id": { "mapTo": "groupid", "type": "string" },
+        "displayName": { "mapTo": "groupid", "type": "string" },
+        "externalId": { "mapTo": "groupid", "type": "string" },
+        "members": { "mapTo": "members", "type": "complexArray" }
+      },
+      "user": {
+        "id": { "mapTo": "userid", "type": "string" },
+        "userName": { "mapTo": "userid", "type": "string" },
+        "externalId": { "mapTo": "userid", "type": "string" },
+        "displayName": { "mapTo": "displayname", "type": "string" },
+        "active": { "mapTo": "enabled", "type": "boolean" },
+        "name.givenName": { "mapTo": "givenName", "type": "string" },
+        "name.familyName": { "mapTo": "familyName", "type": "string" },
+        "name.formatted": { "mapTo": "displayname", "type": "string" },
+        "emails": { "mapTo": "email", "type": "string", "skip": true },
+        "password": { "mapTo": "password", "type": "string", "skip": true }
       }
     }
   }
 }
 ```
 
-Secrets in cleartext are encrypted by the gateway on first start; prefer
-`process.env.NAME` references in the config file.
+Secrets: cleartext values under keys named `password`, `secret`, `clientSecret`,
+`token` or `apiKey` are encrypted in the file on first start (the encryption key is
+derived from the config file name plus machine id, or the `SEED` environment
+variable). Prefer `process.env.NAME` references in committed config files — the
+reference must be the **entire value** and a missing environment variable is a
+startup error. Values can also come from shared JSON files
+(`process.file.<path>`) or single-value text files (`process.text.<path>`).
+See [Secrets from External Sources](https://github.com/jelhub/scimgateway#secrets-from-external-sources)
+in the scimgateway README for the full details.
 
 ## Running
 

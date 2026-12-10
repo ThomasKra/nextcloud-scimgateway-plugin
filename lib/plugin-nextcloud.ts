@@ -536,6 +536,20 @@ function applyPagination(ret: any, resources: any[], totalResults: number | null
   }
 }
 
+// Add a user to a Nextcloud group (OCS: POST /users/<uid>/groups with form field groupid)
+async function addNcGroupMember(baseEntity: string, groupId: string, userId: string, ctx?: any): Promise<void> {
+  await ncRequest(baseEntity, 'POST', `/users/${encodeURIComponent(userId)}/groups`, {
+    groupid: groupId
+  }, "addUserToGroup", ctx)
+}
+
+// Remove a user from a Nextcloud group (OCS: DELETE /users/<uid>/groups with form field groupid)
+async function removeNcGroupMember(baseEntity: string, groupId: string, userId: string, ctx?: any): Promise<void> {
+  await ncRequest(baseEntity, 'DELETE', `/users/${encodeURIComponent(userId)}/groups`, {
+    groupid: groupId
+  }, "removeUserFromGroup", ctx)
+}
+
 // =================================================================================
 // Helper: Convert Nextcloud user data to SCIM format
 // =================================================================================
@@ -1109,12 +1123,7 @@ scimgateway.createGroup = async (baseEntity: string, groupObj: Record<string, an
     if (groupObj.members && Array.isArray(groupObj.members)) {
       for (const member of groupObj.members) {
         if (member.value && member.operation !== 'delete') {
-          // Add user to group
-          await ncRequest(baseEntity, 'POST', `/users/${encodeURIComponent(member.value)}/groups`, {
-          // await ncRequest(baseEntity, 'POST', `/groups/${encodeURIComponent(groupId)}/members`, {
-          //  userid: member.value
-            groupid: groupId
-          }, "addUserToGroup", ctx)
+          await addNcGroupMember(baseEntity, groupId, member.value, ctx)
         }
       }
     }
@@ -1181,18 +1190,9 @@ scimgateway.modifyGroup = async (baseEntity: string, id: string, attrObj: Record
       for (const member of attrObj.members) {
         if (member.value) {
           if (member.operation === 'delete') {
-            // Remove user from group
-            // await ncRequest(baseEntity, 'DELETE', `/groups/${encodeURIComponent(id)}/members/${encodeURIComponent(member.value)}`, null, "removeUserFromGroup", ctx)
-            await ncRequest(baseEntity, 'DELETE', `/users/${encodeURIComponent(member.value)}/groups`, {
-              groupid: id
-            }, "removeUserFromGroup", ctx)
+            await removeNcGroupMember(baseEntity, id, member.value, ctx)
           } else {
-            // Add user to group
-            await ncRequest(baseEntity, 'POST', `/users/${encodeURIComponent(member.value)}/groups`, {
-              // await ncRequest(baseEntity, 'POST', `/groups/${encodeURIComponent(id)}/members`, {
-              //   userid: member.value
-              groupid: id
-            }, "addUserToGroup", ctx)
+            await addNcGroupMember(baseEntity, id, member.value, ctx)
           }
         }
       }

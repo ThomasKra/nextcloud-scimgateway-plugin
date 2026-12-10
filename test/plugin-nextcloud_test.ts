@@ -6,7 +6,9 @@
 // Documented plugin behavior covered here:
 // - deleteUser deactivates (disables) instead of deleting
 // - group rename is only sent to the endpoint when the group id is a UUID
-// - emails are ignored; a dummy password/email is sent on createUser
+// - emails are synced (create/read/update) so Nextcloud can send notifications;
+//   a dummy password is sent on createUser, with a dummy email fallback only
+//   when the IdP sends none
 //
 // Known deviations from the SCIM contract, asserted here as current behavior:
 // - duplicate user/group create returns 400 instead of 409
@@ -89,7 +91,8 @@ const startMockApi = () => {
         if (req.method === 'GET' && !sub) {
           const u = users.get(userid)
           if (!u) return new Response(notFoundXml('The requested user could not be found'), { status: 404, headers: { 'content-type': 'text/xml' } })
-          return new Response(ocsXml(`<id>${u.id}</id><enabled>${u.enabled}</enabled><displayname>${u.displayname}</displayname><email>${u.email}</email>`), { headers: { 'content-type': 'text/xml' } })
+          // quota as a nested object, the way real Nextcloud returns it
+          return new Response(ocsXml(`<id>${u.id}</id><enabled>${u.enabled}</enabled><displayname>${u.displayname}</displayname><email>${u.email}</email><quota><free>5368709120</free><used>1048576</used><total>5368709120</total><relative>0</relative></quota>`), { headers: { 'content-type': 'text/xml' } })
         }
         if (req.method === 'PUT' && (sub === '/disable' || sub === '/enable')) {
           const u = users.get(userid)
@@ -142,7 +145,9 @@ const startMockApi = () => {
         const g = groups.get(gid)
         if (req.method === 'GET') {
           if (!g) return new Response(notFoundXml('The requested group could not be found'), { status: 404, headers: { 'content-type': 'text/xml' } })
-          return new Response(ocsXml(elements('users', [...g.members])), { headers: { 'content-type': 'text/xml' } })
+          // Nextcloud instances with group rename support return the stored
+          // displayname next to the users list
+          return new Response(ocsXml(`<displayname>${g.displayName}</displayname>` + elements('users', [...g.members])), { headers: { 'content-type': 'text/xml' } })
         }
         if (req.method === 'PUT') {
           if (!g) return new Response(notFoundXml('Group not found'), { status: 404, headers: { 'content-type': 'text/xml' } })
@@ -256,6 +261,9 @@ describe('plugin-nextcloud', () => {
     expect(res.body.userName).toBe('alice')
     expect(res.body.displayName).toBe('Alice Anderson')
     expect(res.body.active).toBe(true)
+    // regression: real Nextcloud returns quota as a nested XML object; the
+    // plugin must not stringify it into "[object Object]"
+    expect(res.body.quota).toBeUndefined()
   })
 
   test('getUsers: filter userName eq', async () => {
@@ -277,7 +285,7 @@ describe('plugin-nextcloud', () => {
     expect(res.body.Resources.map((u: any) => u.userName).sort()).toEqual(['alice', 'bob'])
   })
 
-  test('createUser: creates Nextcloud user with dummy password and email, ignores SCIM emails', async () => {
+  test('createUser: forwards real SCIM email, dummy password', async () => {
     resetMockState()
     const res = await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: 'carol', displayName: 'Carol Chen', emails: [{ value: 'carol@example.com', type: 'work' }] })
     expect(res.status).toBe(201)
@@ -287,15 +295,65 @@ describe('plugin-nextcloud', () => {
     expect(create).toBeDefined()
     expect(create!.form.userid).toBe('carol')
     expect(create!.form.displayName).toBe('Carol Chen')
-    // dummy password generated, dummy email used, real SCIM email NOT forwarded
     expect(create!.form.password).toBeDefined()
     expect(create!.form.password!.length).toBe(32)
-    expect(create!.form.email).toBe('carol@scim-provisioning.invalid')
+    // real SCIM email forwarded so Nextcloud can send notifications
+    expect(create!.form.email).toBe('carol@example.com')
 
     const get = await scim('GET', '/Users/carol')
     expect(get.status).toBe(200)
     expect(get.body.displayName).toBe('Carol Chen')
     expect(get.body.active).toBe(true)
+    expect(get.body.emails).toEqual([{ value: 'carol@example.com', primary: true }])
+    // the create response is built from a refetch; no "[object Object]" quota
+    expect(JSON.stringify(res.body)).not.toContain('[object Object]')
+  })
+
+  test('createUser: no SCIM email falls back to dummy address', async () => {
+    resetMockState()
+    const res = await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: 'noemail' })
+    expect(res.status).toBe(201)
+    const create = recorded.find(r => r.method === 'POST' && r.path.endsWith('/ocs/v1.php/cloud/users'))
+    expect(create!.form.email).toBe('noemail@scim-provisioning.invalid')
+  })
+
+  test('createUser: singular email string (Authentik-style mapping) is accepted', async () => {
+    resetMockState()
+    const res = await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: '700000000', displayName: 'User Name (Authentik)', email: 'user.name@domain.de' })
+    expect(res.status).toBe(201)
+    const create = recorded.find(r => r.method === 'POST' && r.path.endsWith('/ocs/v1.php/cloud/users'))
+    expect(create!.form.email).toBe('user.name@domain.de')
+    const get = await scim('GET', '/Users/700000000')
+    expect(get.body.email).toBe('user.name@domain.de')
+    expect(get.body.emails).toEqual([{ value: 'user.name@domain.de', primary: true }])
+  })
+
+  test('modifyUser: singular email string is applied', async () => {
+    resetMockState()
+    const res = await scim('PATCH', '/Users/alice', {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [{ op: 'replace', value: { email: 'alice.authentik@example.com' } }],
+    })
+    expect(res.status).toBe(200)
+    const edit = recorded.find(r => r.method === 'PUT' && r.path.endsWith('/ocs/v1.php/cloud/users/alice') && r.form.key === 'email')
+    expect(edit).toBeDefined()
+    expect(edit!.form.value).toBe('alice.authentik@example.com')
+  })
+
+  test('createUser: primary email preferred over secondary', async () => {
+    resetMockState()
+    const res = await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: 'multimail', emails: [{ value: 'old@example.com', type: 'home' }, { value: 'primary@example.com', type: 'work', primary: true }] })
+    expect(res.status).toBe(201)
+    const create = recorded.find(r => r.method === 'POST' && r.path.endsWith('/ocs/v1.php/cloud/users'))
+    expect(create!.form.email).toBe('primary@example.com')
+  })
+
+  test('createUser: work email preferred over other types when no primary', async () => {
+    resetMockState()
+    const res = await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: 'workmail', emails: [{ value: 'home@example.com', type: 'home' }, { value: 'work@example.com', type: 'work' }] })
+    expect(res.status).toBe(201)
+    const create = recorded.find(r => r.method === 'POST' && r.path.endsWith('/ocs/v1.php/cloud/users'))
+    expect(create!.form.email).toBe('work@example.com')
   })
 
   // DEVIATION: SCIM (and IdPs like Entra/Okta) expect 409 on duplicate create.
@@ -319,6 +377,20 @@ describe('plugin-nextcloud', () => {
     expect(edit!.form.value).toBe('Alice A. Updated')
     const get = await scim('GET', '/Users/alice')
     expect(get.body.displayName).toBe('Alice A. Updated')
+  })
+
+  test('modifyUser: email update uses OCS key/value edit', async () => {
+    resetMockState()
+    const res = await scim('PATCH', '/Users/alice', {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [{ op: 'replace', value: { emails: [{ value: 'alice.new@example.com', primary: true }] } }],
+    })
+    expect(res.status).toBe(200)
+    const edit = recorded.find(r => r.method === 'PUT' && r.path.endsWith('/ocs/v1.php/cloud/users/alice') && r.form.key === 'email')
+    expect(edit).toBeDefined()
+    expect(edit!.form.value).toBe('alice.new@example.com')
+    const get = await scim('GET', '/Users/alice')
+    expect(get.body.emails).toEqual([{ value: 'alice.new@example.com', primary: true }])
   })
 
   test('modifyUser: active=false disables the Nextcloud user', async () => {
@@ -499,6 +571,35 @@ const authentikUserUuid = '9f1c0e2a-77b1-4a55-9d3e-1f2a3b4c5d6e'
 const authentikGroupUuid = 'aa11bb22-cc33-4d44-8e55-ff6677889900'
 
 describe('plugin-nextcloud (authentik-style requests)', () => {
+  test('authentik user create: exact captured request shape (authentik 2026.11)', async () => {
+    resetMockState()
+    // this is the real body captured via mitmproxy from authentik 2026.11,
+    // including the custom nextcloud_groups attribute from the property mapping
+    const res = await scim('POST', '/Users', {
+      userName: '10000',
+      displayName: 'BRKID TEST SCIM (Authentik)',
+      active: true,
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+      externalId: 'b58dfaf0ebb26e9dbb7b220eaa497f4323c3d0c2df7443c4e17d10f1811a5b92',
+      nextcloud_groups: [],
+      email: 'scim@ugsanel.de',
+    })
+    expect(res.status).toBe(201)
+    expect(res.body.id).toBe('10000') // Nextcloud userid comes from userName
+    expect(res.body.displayName).toBe('BRKID TEST SCIM (Authentik)')
+    expect(JSON.stringify(res.body)).not.toContain('[object Object]')
+
+    const create = recorded.find(r => r.method === 'POST' && r.path.endsWith('/ocs/v1.php/cloud/users'))
+    expect(create).toBeDefined()
+    expect(create!.form.userid).toBe('10000')
+    expect(create!.form.displayName).toBe('BRKID TEST SCIM (Authentik)')
+    // dummy password generated, real SCIM email (singular string from the
+    // authentik property mapping) forwarded to Nextcloud
+    expect(create!.form.password).toBeDefined()
+    expect(create!.form.password!.length).toBe(32)
+    expect(create!.form.email).toBe('scim@ugsanel.de')
+  })
+
   test('authentik user create: full body with externalId, name, emails, photos', async () => {
     resetMockState()
     const res = await scim('POST', '/Users', {
@@ -575,6 +676,40 @@ describe('plugin-nextcloud (authentik-style requests)', () => {
     expect(users.get('jdoe')!.enabled).toBe(false) // not deleted
   })
 
+  // captured 2026-12-09 from authentik 2026.11 full sync: group create sends
+  // displayName + externalId only, no members (memberships come as PATCHes later)
+  test('authentik full-sync group create: displayName + externalId, no members', async () => {
+    resetMockState()
+    const res = await scim('POST', '/Groups', {
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
+      displayName: 'nextcloud_Testgroup_Sync',
+      externalId: 'd3decddc-bdd1-4e92-b512-9556737fbc93',
+    })
+    expect(res.status).toBe(201)
+    // Nextcloud group id is the authentik UUID, Location reflects it
+    expect(res.body.id).toBe('d3decddc-bdd1-4e92-b512-9556737fbc93')
+    expect(res.body.displayName).toBe('nextcloud_Testgroup_Sync')
+    expect(res.body.members).toBeUndefined() // no members on a fresh full-sync create
+
+    // unique lookup reads the stored displayname back (not just the gid)
+    const get = await scim('GET', `/Groups/d3decddc-bdd1-4e92-b512-9556737fbc93`)
+    expect(get.status).toBe(200)
+    expect(get.body.id).toBe('d3decddc-bdd1-4e92-b512-9556737fbc93')
+    expect(get.body.displayName).toBe('nextcloud_Testgroup_Sync')
+    expect(get.body.members).toBeUndefined() // unique lookup without attributes=members
+
+    // endpoint calls: POST /groups with the UUID as groupid, then displayName set
+    const create = recorded.find(r => r.method === 'POST' && r.path.endsWith('/ocs/v1.php/cloud/groups'))
+    expect(create).toBeDefined()
+    expect(create!.form.groupid).toBe('d3decddc-bdd1-4e92-b512-9556737fbc93')
+    const rename = recorded.find(r => r.method === 'PUT' && r.path.endsWith('/ocs/v1.php/cloud/groups/d3decddc-bdd1-4e92-b512-9556737fbc93') && r.form.key === 'displayname')
+    expect(rename).toBeDefined()
+    expect(rename!.form.value).toBe('nextcloud_Testgroup_Sync')
+
+    expect(groups.get('d3decddc-bdd1-4e92-b512-9556737fbc93')!.displayName).toBe('nextcloud_Testgroup_Sync')
+    expect(groups.get('d3decddc-bdd1-4e92-b512-9556737fbc93')!.members.size).toBe(0)
+  })
+
   test('authentik group create: externalId UUID, displayName, members with $ref', async () => {
     resetMockState()
     await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: 'jdoe', displayName: 'John Doe' })
@@ -606,6 +741,28 @@ describe('plugin-nextcloud (authentik-style requests)', () => {
     expect([...groups.get(authentikGroupUuid)!.members]).toEqual(['jdoe'])
   })
 
+  // captured 2026-12-09 from authentik 2026.11: member remove encodes the user
+  // in the path filter and sends no value array (unlike the add, which uses value)
+  test('authentik group membership remove via path filter (captured shape)', async () => {
+    resetMockState()
+    await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: '70199231', displayName: 'Test User' })
+    groups.set('d3decddc-bdd1-4e92-b512-9556737fbc93', { name: 'd3decddc-bdd1-4e92-b512-9556737fbc93', displayName: 'nextcloud_Testgroup_Sync', members: new Set(['70199231']) })
+
+    const res = await scim('PATCH', '/Groups/d3decddc-bdd1-4e92-b512-9556737fbc93', {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [
+        { op: 'remove', path: 'members[value eq "70199231"]' },
+      ],
+    })
+    expect(res.status).toBe(204)
+    // the DELETE /users/<uid>/groups call must carry groupid as form data
+    // (regression: ncRequest must form-encode DELETE bodies, or the member stays)
+    const remove = recorded.find(r => r.method === 'DELETE' && r.path.endsWith('/ocs/v1.php/cloud/users/70199231/groups'))
+    expect(remove).toBeDefined()
+    expect(remove!.form.groupid).toBe('d3decddc-bdd1-4e92-b512-9556737fbc93')
+    expect([...groups.get('d3decddc-bdd1-4e92-b512-9556737fbc93')!.members]).toEqual([])
+  })
+
   // regression test: ncRequest must form-encode DELETE bodies too, otherwise
   // Nextcloud never sees the groupid and the member silently stays
   test('authentik group membership remove via PATCH', async () => {
@@ -622,6 +779,63 @@ describe('plugin-nextcloud (authentik-style requests)', () => {
     expect(remove).toBeDefined()
     expect(remove!.form.groupid).toBe(authentikGroupUuid)
     expect([...groups.get(authentikGroupUuid)!.members]).toEqual([])
+  })
+
+  // captured 2026-12-09 from authentik 2026.11: rename comes as a path-less
+  // replace whose value object carries displayName (+ schemas/externalId)
+  test('authentik group rename via path-less replace (captured shape)', async () => {
+    resetMockState()
+    groups.set(authentikGroupUuid, { name: authentikGroupUuid, displayName: 'nextcloud_Testgroup_Sync', members: new Set() })
+
+    const res = await scim('PATCH', `/Groups/${authentikGroupUuid}`, {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [
+        {
+          op: 'replace',
+          value: {
+            displayName: 'nextcloud_TestgroupSCIMSync',
+            schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
+            externalId: authentikGroupUuid,
+          },
+        },
+      ],
+    })
+    expect(res.status).toBe(204)
+    const rename = recorded.find(r => r.method === 'PUT' && r.path.endsWith(`/ocs/v1.php/cloud/groups/${authentikGroupUuid}`) && r.form.key === 'displayname')
+    expect(rename).toBeDefined()
+    expect(rename!.form.value).toBe('nextcloud_TestgroupSCIMSync')
+    expect(groups.get(authentikGroupUuid)!.displayName).toBe('nextcloud_TestgroupSCIMSync')
+
+    // authentik verifies the rename with a GET: the stored displayname must
+    // come back, not the gid (regression: ncGroupToScim hardcoded the gid)
+    const get = await scim('GET', `/Groups/${authentikGroupUuid}`)
+    expect(get.status).toBe(200)
+    expect(get.body.displayName).toBe('nextcloud_TestgroupSCIMSync')
+  })
+
+  // captured 2026-12-09 from authentik 2026.11: multiple single-member add
+  // operations in one PATCH
+  test('authentik multi-op member add in one PATCH (captured shape)', async () => {
+    resetMockState()
+    for (const uid of ['90000', '10000', '70199231']) {
+      await scim('POST', '/Users', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], userName: uid, displayName: `User ${uid}` })
+    }
+    groups.set(authentikGroupUuid, { name: authentikGroupUuid, displayName: 'nextcloud_Testgroup_Sync', members: new Set() })
+
+    const res = await scim('PATCH', `/Groups/${authentikGroupUuid}`, {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
+      Operations: [
+        { op: 'add', path: 'members', value: [{ value: '90000' }] },
+        { op: 'add', path: 'members', value: [{ value: '10000' }] },
+        { op: 'add', path: 'members', value: [{ value: '70199231' }] },
+      ],
+    })
+    expect(res.status).toBe(204)
+    expect([...groups.get(authentikGroupUuid)!.members].sort()).toEqual(['10000', '70199231', '90000'])
+    // three separate POST /users/<uid>/groups calls
+    const adds = recorded.filter(r => r.method === 'POST' && r.path.includes('/ocs/v1.php/cloud/users/') && r.path.endsWith('/groups'))
+    expect(adds.length).toBe(3)
+    expect(adds.every(a => a.form.groupid === authentikGroupUuid)).toBe(true)
   })
 
   test('authentik group rename via PATCH (UUID id)', async () => {

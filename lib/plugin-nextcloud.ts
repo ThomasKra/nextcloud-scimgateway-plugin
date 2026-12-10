@@ -5,7 +5,8 @@
 //          - Provisions users and groups to Nextcloud via OCS Provisioning API
 //          - Supports Nextcloud versions 29-36
 //          - Uses App-Token authentication
-//          - Ignores emails and passwords (handled by user_oidc plugin)
+//          - Passwords are ignored (user_oidc handles login); emails are
+//            synced for Nextcloud notifications
 //
 // API Documentation:
 //   https://docs.nextcloud.com/server/latest/admin_manual/configuration_user/user_provisioning_api.html
@@ -238,7 +239,10 @@ function parseOcsResponse(xmlString: string): { status: string; statuscode: numb
         // Extract simple fields
         const simpleFields = ['id', 'enabled', 'displayname', 'displayName', 'display-name', 'email', 'quota', 'phone', 'address', 'website', 'twitter']
         for (const field of simpleFields) {
-          if (data[field] !== undefined && data[field] !== null) {
+          // skip nested XML objects (e.g. real Nextcloud returns quota as
+          // <quota><free>..</free><used>..</used>..</quota>) - String() would
+          // turn them into "[object Object]"
+          if (data[field] !== undefined && data[field] !== null && typeof data[field] !== 'object') {
             const value = String(data[field]).trim()
             // Convert to boolean for enabled field
             if (field === 'enabled') {
@@ -497,6 +501,22 @@ async function ncRequest(
   }
 }
 
+// Extract the preferred email from a SCIM emails attribute. Handles:
+// - plain string
+// - SCIM array [{ value, primary, type }, ...]
+// - gateway type-converted object { work: { value }, undefined: { value }, ... }
+//   (convertedScim turns multivalue arrays into this shape before createUser/modifyUser)
+function extractScimEmail(emails: any): string | undefined {
+  if (!emails) return undefined
+  if (typeof emails === 'string' && emails.trim()) return emails.trim()
+  const candidates: any[] = Array.isArray(emails)
+    ? emails
+    : typeof emails === 'object' ? Object.values(emails) : []
+  const usable = candidates.filter((e: any) => typeof e?.value === 'string' && e.value.trim())
+  const chosen = usable.find((e: any) => e.primary) || usable.find((e: any) => e.type === 'work') || usable[0]
+  return chosen ? chosen.value.trim() : undefined
+}
+
 // =================================================================================
 // Helper: Convert Nextcloud user data to SCIM format
 // =================================================================================
@@ -516,6 +536,14 @@ function ncUserToScim(ncUser: any, baseEntity: string): any {
     }
   }
   
+  // Map email back to SCIM (Nextcloud returns it as 'email').
+  // 'emails' is the standard form; 'email' is echoed so the gateway's PUT
+  // diff (deltaObj) matches IdPs that send the singular attribute.
+  if (typeof ncUser.email === 'string' && ncUser.email.trim()) {
+    scimUser.emails = [{ value: ncUser.email.trim(), primary: true }]
+    scimUser.email = ncUser.email.trim()
+  }
+  
   // Map groups if available
   if (ncUser.groups && Array.isArray(ncUser.groups)) {
     scimUser.groups = ncUser.groups.map((groupId: string) => ({
@@ -533,10 +561,12 @@ function ncUserToScim(ncUser: any, baseEntity: string): any {
   return scimUser
 }
 
-function ncGroupToScim(groupId: string, members?: string[]): any {
+function ncGroupToScim(groupId: string, members?: string[], displayname?: string): any {
   const scimGroup: any = {
     id: groupId,
-    displayName: groupId,
+    // Nextcloud (with group rename support) stores a displayname next to the
+    // gid; fall back to the gid when the endpoint does not return one
+    displayName: displayname || groupId,
     externalId: groupId
   }
   
@@ -568,7 +598,6 @@ function scimToNcUser(scimUser: any, baseEntity: string): Record<string, any> {
   
   // Validate userid - Nextcloud has restrictions on usernames
   // They must be alphanumeric with some special characters, no spaces
-  // TODO: Check for UUID!
   if (!/^[a-zA-Z0-9_.@-]+$/.test(ncUser.userid)) {
     scimgateway.logWarn(baseEntity, `scimToNcUser: userid '${ncUser.userid}' may contain invalid characters for Nextcloud`)
   }
@@ -594,9 +623,15 @@ function scimToNcUser(scimUser: any, baseEntity: string): Record<string, any> {
     ncUser.enabled = scimUser.active
   }
   
-  // Ignore emails and password as per requirements
-  // They are handled by user_oidc plugin in Nextcloud
-  // We explicitly do NOT include these in the Nextcloud user object
+  // email - used by Nextcloud for notifications (shares, activity, Talk/Calendar
+  // invites). Not used for authentication (user_oidc handles login), so storing
+  // the real address is safe and required for mail delivery.
+  // Accepts standard SCIM emails[] and the singular 'email' string that some
+  // IdPs (e.g. customized Authentik property mappings) send instead.
+  const scimEmail = extractScimEmail(scimUser.emails) ?? extractScimEmail(scimUser.email)
+  if (scimEmail) {
+    ncUser.email = scimEmail
+  }
   
   // Extract groups from SCIM
   if (scimUser.groups && Array.isArray(scimUser.groups)) {
@@ -799,9 +834,14 @@ scimgateway.createUser = async (baseEntity: string, userObj: Record<string, any>
     body.password = createRandomPassword(32) //scimgateway.generateRandomPassword(32)
 
     
-    // Also provide a dummy email to satisfy Nextcloud's requirements
-    // This email will not be used since user_oidc handles email authentication
-    body.email = `${ncUser.userid}@scim-provisioning.invalid`
+    // Provide the real SCIM email so Nextcloud can deliver notifications
+    // (shares, activity, Talk/Calendar invites). The dummy address is only a
+    // last-resort fallback for IdPs that send no email at all: Nextcloud does
+    // not strictly require one here because we set a password, but some
+    // instances are configured to expect an address on create.
+    // user_oidc handles authentication, not mail delivery, so this does not
+    // interfere with login.
+    body.email = ncUser.email || `${ncUser.userid}@scim-provisioning.invalid`
     
     // Add groups if provided
     if (ncUser.groups && ncUser.groups.length > 0) {
@@ -884,6 +924,13 @@ scimgateway.modifyUser = async (baseEntity: string, id: string, attrObj: Record<
     // Handle displayName
     if (attrObj.displayName !== undefined) {
       ncUpdates.displayname = attrObj.displayName
+    }
+    
+    // Handle email (standard SCIM array, singular string as sent by e.g.
+    // customized Authentik mappings, or gateway type-converted object)
+    const scimEmail = extractScimEmail(attrObj.emails) ?? extractScimEmail(attrObj.email)
+    if (scimEmail) {
+      ncUpdates.email = scimEmail
     }
     
     // Handle active status (enable/disable)
@@ -1020,16 +1067,25 @@ scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, 
     const scimGroups: any[] = []
     for (const groupId of ncGroups) {
       let members: string[] = []
-      
-      // Only fetch members if attributes include members
-      if (attributes && (attributes.includes('members') || attributes.includes('members.value'))) {
+      let displayname: string | undefined
+
+      // Fetch group details when members are requested, or for a unique
+      // lookup (single group), so the stored displayname can be reported
+      if (ncGroups.length === 1 || (attributes && (attributes.includes('members') || attributes.includes('members.value')))) {
         const groupResponse = await ncRequest(baseEntity, 'GET', `/groups/${encodeURIComponent(groupId)}`, null, "getGroup", ctx)
-        if (groupResponse.body && groupResponse.body.users) {
-          members = groupResponse.body.users
+        if (groupResponse.body) {
+          if (groupResponse.body.users) {
+            members = groupResponse.body.users
+          }
+          if (typeof groupResponse.body.displayname === 'string') {
+            displayname = groupResponse.body.displayname
+          } else if (typeof groupResponse.body.displayName === 'string') {
+            displayname = groupResponse.body.displayName
+          }
         }
       }
-      
-      scimGroups.push(ncGroupToScim(groupId, members))
+
+      scimGroups.push(ncGroupToScim(groupId, members, displayname))
     }
     
     // Apply pagination

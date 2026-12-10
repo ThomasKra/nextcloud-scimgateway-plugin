@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run tests
+        run: bun test ./test/
+
+      # The repository contains pre-existing typecheck errors outside the
+      # plugin (node_modules typings); fail only on errors in the plugin
+      - name: Typecheck plugin
+        run: |
+          if bunx tsc --noEmit 2>&1 | grep 'lib/plugin-nextcloud'; then
+            echo "::error::typecheck errors in lib/plugin-nextcloud.ts"
+            exit 1
+          fi

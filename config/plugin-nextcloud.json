@@ -24,7 +24,7 @@
     "auth": {
       "basic": [
         {
-          "username": null,
+          "username": "gwadmin",
           "password": null,
           "readOnly": false,
           "baseEntities": []

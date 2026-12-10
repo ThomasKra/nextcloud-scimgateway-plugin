@@ -517,6 +517,43 @@ function extractScimEmail(emails: any): string | undefined {
   return chosen ? chosen.value.trim() : undefined
 }
 
+// Fetch details for a list of Nextcloud usernames in parallel
+async function fetchUserDetails(baseEntity: string, usernames: string[], ctx?: any): Promise<any[]> {
+  const userPromises = usernames.map(async (username: string) => {
+    const userResponse = await ncRequest(baseEntity, 'GET', `/users/${encodeURIComponent(username)}`, null, "getUser", ctx)
+    return userResponse.body
+  })
+  return Promise.all(userPromises)
+}
+
+// Fetch the user list for a path (plain list or search result) and hydrate user details
+async function fetchUserList(baseEntity: string, path: string, ctx?: any): Promise<any[]> {
+  const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
+  if (response.body && response.body.users) {
+    return fetchUserDetails(baseEntity, response.body.users, ctx)
+  }
+  return []
+}
+
+// Fetch the group id list for a path (plain list or search result)
+async function fetchGroupIds(baseEntity: string, path: string, ctx?: any): Promise<string[]> {
+  const response = await ncRequest(baseEntity, 'GET', path, null, "getGroup", ctx)
+  return response.body && response.body.groups ? response.body.groups : []
+}
+
+// Apply SCIM pagination to a handler result in place
+function applyPagination(ret: any, resources: any[], totalResults: number | null, startIndex: number, count: number): void {
+  if (totalResults !== null) {
+    ret.totalResults = totalResults
+    ret.Resources = resources.slice(startIndex - 1, startIndex - 1 + count)
+    ret.startIndex = startIndex
+  } else {
+    ret.totalResults = resources.length
+    ret.Resources = resources.slice(0, count)
+    ret.startIndex = 1
+  }
+}
+
 // =================================================================================
 // Helper: Convert Nextcloud user data to SCIM format
 // =================================================================================
@@ -690,12 +727,7 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
         
         const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
         if (response.body && response.body.users) {
-          // Get each user's details
-          const userPromises = response.body.users.map(async (username: string) => {
-            const userResponse = await ncRequest(baseEntity, 'GET', `/users/${encodeURIComponent(username)}`, null, "getUser", ctx)
-            return userResponse.body
-          })
-          ncUsers = await Promise.all(userPromises)
+          ncUsers = await fetchUserDetails(baseEntity, response.body.users, ctx)
         }
         totalResults = ncUsers.length
       } else {
@@ -704,12 +736,7 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
         
         const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
         if (response.body && response.body.users) {
-          // Get details for each matching user
-          const userPromises = response.body.users.map(async (username: string) => {
-            const userResponse = await ncRequest(baseEntity, 'GET', `/users/${encodeURIComponent(username)}`, null, "getUser", ctx)
-            return userResponse.body
-          })
-          ncUsers = await Promise.all(userPromises)
+          ncUsers = await fetchUserDetails(baseEntity, response.body.users, ctx)
         }
         totalResults = ncUsers.length
       }
@@ -718,28 +745,19 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
       // We'll try to handle basic cases
       scimgateway.logWarn(baseEntity, `${action}: advanced filtering not fully supported: ${getObj.rawFilter}`)
       path = '/users'
-      
+
       const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
       if (response.body && response.body.users) {
-        const userPromises = response.body.users.map(async (username: string) => {
-          const userResponse = await ncRequest(baseEntity, 'GET', `/users/${encodeURIComponent(username)}`, null, "getUser", ctx)
-          return userResponse.body
-        })
-        ncUsers = await Promise.all(userPromises)
+        ncUsers = await fetchUserDetails(baseEntity, response.body.users, ctx)
       }
       totalResults = ncUsers.length
     } else {
       // Get all users
       path = '/users'
-      
+
       const response = await ncRequest(baseEntity, 'GET', path, null, "getUser", ctx)
       if (response.body && response.body.users) {
-        // Get details for all users
-        const userPromises = response.body.users.map(async (username: string) => {
-          const userResponse = await ncRequest(baseEntity, 'GET', `/users/${encodeURIComponent(username)}`, null, "getUser", ctx)
-          return userResponse.body
-        })
-        ncUsers = await Promise.all(userPromises)
+        ncUsers = await fetchUserDetails(baseEntity, response.body.users, ctx)
       }
       totalResults = ncUsers.length
     }
@@ -752,15 +770,7 @@ scimgateway.getUsers = async (baseEntity: string, getObj: Record<string, any>, a
     const scimUsers = ncUsers.map(ncUser => ncUserToScim(ncUser, baseEntity))
     
     // Apply pagination
-    if (totalResults !== null) {
-      ret.totalResults = totalResults
-      ret.Resources = scimUsers.slice(targetStartIndex - 1, targetStartIndex - 1 + targetCount)
-      ret.startIndex = targetStartIndex
-    } else {
-      ret.totalResults = scimUsers.length
-      ret.Resources = scimUsers.slice(0, targetCount)
-      ret.startIndex = 1
-    }
+    applyPagination(ret, scimUsers, totalResults, targetStartIndex, targetCount)
 
     scimgateway.logDebug(baseEntity, `handling ${action} ret=${JSON.stringify(ret)}`)
     return ret
@@ -878,10 +888,6 @@ scimgateway.createUser = async (baseEntity: string, userObj: Record<string, any>
 // deleteUser
 // =================================================
 scimgateway.deleteUser = async (baseEntity: string, id: string,  ctx: undefined | Record<string, any>) => {
-  const status_messages: Record<number, string> = {
-      100: "successful",
-      101: "failure",
-  }
   const action = 'deleteUser'
   scimgateway.logDebug(baseEntity, `handling ${action} id=${id} passThrough=${ctx ? 'true' : 'false'}`)
 
@@ -972,9 +978,6 @@ scimgateway.modifyUser = async (baseEntity: string, id: string, attrObj: Record<
 // getGroups
 // =================================================
 scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, attributes: string[],  ctx: undefined | Record<string, any>) => {
-  const status_messages: Record<number, string> = {
-    100: 'successful'
- }
   const action = 'getGroups'
   scimgateway.logDebug(baseEntity, `handling ${action} getObj=${getObj ? JSON.stringify(getObj) : ''} attributes=${attributes} passThrough=${ctx ? 'true' : 'false'}`)
 
@@ -1013,10 +1016,7 @@ scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, 
         const userId = getObj.value
         
         // First, get all groups
-        const allGroupsResponse = await ncRequest(baseEntity, 'GET', '/groups', null, "getGroup", ctx)
-        if (allGroupsResponse.body && allGroupsResponse.body.groups) {
-          ncGroups = allGroupsResponse.body.groups
-        }
+        ncGroups = await fetchGroupIds(baseEntity, '/groups', ctx)
         
         // Filter groups where user is a member
         const groupsWithUser: string[] = []
@@ -1031,30 +1031,21 @@ scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, 
       } else {
         // Simple filtering
         path = `/groups?search=${encodeURIComponent(getObj.value)}`
-        
-        const response = await ncRequest(baseEntity, 'GET', path, null, "getGroup", ctx)
-        if (response.body && response.body.groups) {
-          ncGroups = response.body.groups
-        }
+
+        ncGroups = await fetchGroupIds(baseEntity, path, ctx)
         totalResults = ncGroups.length
       }
     } else if (getObj.rawFilter) {
       scimgateway.logWarn(baseEntity, `${action}: advanced filtering not fully supported: ${getObj.rawFilter}`)
       path = '/groups'
-      
-      const response = await ncRequest(baseEntity, 'GET', path, null, "getGroup", ctx)
-      if (response.body && response.body.groups) {
-        ncGroups = response.body.groups
-      }
+
+      ncGroups = await fetchGroupIds(baseEntity, path, ctx)
       totalResults = ncGroups.length
     } else {
       // Get all groups
       path = '/groups'
-      
-      const response = await ncRequest(baseEntity, 'GET', path, null, "getGroup", ctx)
-      if (response.body && response.body.groups) {
-        ncGroups = response.body.groups
-      }
+
+      ncGroups = await fetchGroupIds(baseEntity, path, ctx)
       totalResults = ncGroups.length
     }
     
@@ -1089,15 +1080,7 @@ scimgateway.getGroups = async (baseEntity: string, getObj: Record<string, any>, 
     }
     
     // Apply pagination
-    if (totalResults !== null) {
-      ret.totalResults = totalResults
-      ret.Resources = scimGroups.slice(targetStartIndex - 1, targetStartIndex - 1 + targetCount)
-      ret.startIndex = targetStartIndex
-    } else {
-      ret.totalResults = scimGroups.length
-      ret.Resources = scimGroups.slice(0, targetCount)
-      ret.startIndex = 1
-    }
+    applyPagination(ret, scimGroups, totalResults, targetStartIndex, targetCount)
 
     scimgateway.logDebug(baseEntity, `handling ${action} ret=${JSON.stringify(ret)}`)
     return ret

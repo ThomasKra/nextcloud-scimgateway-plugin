@@ -1,0 +1,10 @@
+# scimgateway example plugins (recreated by postinstall on every install)
+plugin-api.ts
+plugin-entra-id.ts
+plugin-generic.ts
+plugin-ldap.ts
+plugin-loki.ts
+plugin-mongodb.ts
+plugin-mssql.ts
+plugin-saphana.ts
+plugin-soap.ts

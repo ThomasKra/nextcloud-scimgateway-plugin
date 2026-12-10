@@ -171,6 +171,12 @@ function getProvisioningStatusMessage(
 // Nextcloud OCS API Helper Functions
 // =================================================================================
 
+// Normalize an OCS <element> list (single value or array) to a trimmed string array
+function elementList(value: any): string[] {
+  const list = Array.isArray(value) ? value : [value]
+  return list.map((v: any) => String(v).trim()).filter((v: string) => v)
+}
+
 /**
  * Parse OCS XML response to JSON
  * Nextcloud OCS responses are in XML format.
@@ -210,9 +216,7 @@ function parseOcsResponse(xmlString: string): { status: string; statuscode: numb
       if (data.users) {
         // Users can be in <element> tags or as direct child elements
         if (data.users.element) {
-          const users = Array.isArray(data.users.element) 
-            ? data.users.element.map((u: any) => String(u).trim()).filter((u: string) => u) 
-            : [String(data.users.element).trim()]
+          const users = elementList(data.users.element)
           if (users.length > 0) {
             result.data.users = users
           }
@@ -224,9 +228,7 @@ function parseOcsResponse(xmlString: string): { status: string; statuscode: numb
       
       // Handle groups list (array of elements)
       if (data.groups && data.groups.element) {
-        const groups = Array.isArray(data.groups.element) 
-          ? data.groups.element.map((g: any) => String(g).trim()).filter((g: string) => g) 
-          : [String(data.groups.element).trim()]
+        const groups = elementList(data.groups.element)
         if (groups.length > 0) {
           result.data.groups = groups
         }
@@ -250,26 +252,6 @@ function parseOcsResponse(xmlString: string): { status: string; statuscode: numb
             } else {
               obj[field] = value
             }
-          }
-        }
-        
-        // Extract groups for a user
-        if (data.groups && data.groups.element) {
-          const userGroups = Array.isArray(data.groups.element) 
-            ? data.groups.element.map((g: any) => String(g).trim()).filter((g: string) => g) 
-            : [String(data.groups.element).trim()]
-          if (userGroups.length > 0) {
-            obj.groups = userGroups
-          }
-        }
-        
-        // Extract users for a group
-        if (data.users && data.users.element) {
-          const groupUsers = Array.isArray(data.users.element) 
-            ? data.users.element.map((u: any) => String(u).trim()).filter((u: string) => u) 
-            : [String(data.users.element).trim()]
-          if (groupUsers.length > 0) {
-            obj.users = groupUsers
           }
         }
         

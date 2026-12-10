@@ -41,11 +41,15 @@ const users = new Map<string, NcUser>()
 const groups = new Map<string, NcGroup>()
 // every request the plugin made, for assertions on method/path/form body
 const recorded: { method: string, path: string, form: Record<string, string> }[] = []
+// failure injection: when nonzero, the next POST /users/<uid>/groups (add member)
+// returns this OCS statuscode as a failure, then clears itself
+let failAddMemberWith = 0
 
 const resetMockState = () => {
   users.clear()
   groups.clear()
   recorded.length = 0
+  failAddMemberWith = 0
   users.set('alice', { id: 'alice', enabled: true, displayname: 'Alice Anderson', email: 'alice@example.com' })
   users.set('bob', { id: 'bob', enabled: false, displayname: 'Bob Brown', email: 'bob@example.com' })
   // displayName defaults to the group id, as on a stock Nextcloud instance
@@ -111,6 +115,11 @@ const startMockApi = () => {
           return new Response(ocsXml(''), { headers: { 'content-type': 'text/xml' } })
         }
         if (req.method === 'POST' && sub === '/groups') {
+          if (failAddMemberWith) {
+            const statuscode = failAddMemberWith
+            failAddMemberWith = 0
+            return new Response(ocsXml('', statuscode, 'failure', 'group does not exist'), { status: 400, headers: { 'content-type': 'text/xml' } })
+          }
           const g = groups.get(form.groupid)
           const u = users.get(userid)
           if (!g) return new Response(ocsXml('', 102, 'failure', 'group does not exist'), { status: 400, headers: { 'content-type': 'text/xml' } })
@@ -497,6 +506,26 @@ describe('plugin-nextcloud', () => {
 
     const duplicate = await scim('POST', '/Groups', { schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'], displayName: 'staff', externalId: 'staff' })
     expect(duplicate.status).toBe(201)
+  })
+
+  // REGRESSION (createGroup idempotency): addUserToGroup uses the same raw OCS
+  // code 102 for "group does not exist" that createGroup uses for "already
+  // exists". A member-add failure must surface as an error, not be swallowed
+  // as idempotent success (which would silently drop the member).
+  test('createGroup: member-add failure (addUserToGroup 102) is an error, not idempotent success', async () => {
+    resetMockState()
+    failAddMemberWith = 102
+    const uuid = '12345678-1234-4234-8234-123456789def'
+    const res = await scim('POST', '/Groups', {
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
+      displayName: 'Broken',
+      externalId: uuid,
+      members: [{ value: 'bob' }],
+    })
+    expect(res.status).toBe(404)
+    // the group itself was created; only the member add failed and is reported
+    expect(groups.has(uuid)).toBe(true)
+    expect([...groups.get(uuid)!.members]).toEqual([])
   })
 
   test('modifyGroup: add and remove member on a non-UUID group', async () => {

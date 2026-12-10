@@ -210,12 +210,16 @@ function ocsErrorHttpCode(provisioningAction: ProvisioningAction, statuscode: nu
 
 // Error for an OCS failure, following the gateway convention of a "#<code>"
 // err.name suffix that is translated into the SCIM error status. The raw OCS
-// statuscode and mapped httpCode are attached for handler-level idempotency.
-function ocsError(httpCode: number, message: string, ocsStatuscode?: number): Error {
+// statuscode, mapped httpCode and originating provisioningAction are attached
+// for handler-level idempotency (OCS codes are ambiguous across actions, e.g.
+// 102 means "already exists" for createUser/createGroup but "group does not
+// exist" for addUserToGroup).
+function ocsError(httpCode: number, message: string, ocsStatuscode?: number, provisioningAction?: ProvisioningAction): Error {
   const err = new Error(message)
   err.name = `Error#${httpCode}`
   ;(err as any).httpCode = httpCode
   ;(err as any).ocsStatuscode = ocsStatuscode
+  ;(err as any).provisioningAction = provisioningAction
   return err
 }
 
@@ -470,7 +474,7 @@ async function ncRequest(
             const statusHint = getProvisioningStatusMessage(provisioningAction, parsed.statuscode, '')
             const errorMsg = parsed.message || `OCS error: ${parsed.status} (${parsed.statuscode})` + (statusHint ? ` -- ${statusHint}` : '')
             scimgateway.logError(baseEntity, `${action} OCS error: ${errorMsg}`)
-            throw ocsError(httpCode, errorMsg, parsed.statuscode)
+            throw ocsError(httpCode, errorMsg, parsed.statuscode, provisioningAction)
           }
           
           scimgateway.logDebug(baseEntity, `parsed response: ${JSON.stringify(parsed)}`)
@@ -511,7 +515,7 @@ async function ncRequest(
         const httpCode = ocsErrorHttpCode(provisioningAction, parsed.statuscode, parsed.message)
         const statusHint = getProvisioningStatusMessage(provisioningAction, parsed.statuscode, '')
         const errorMsg = parsed.message || `OCS error: ${parsed.status} (${parsed.statuscode})` + (statusHint ? ` -- ${statusHint}` : '')
-        throw ocsError(httpCode, errorMsg, parsed.statuscode)
+        throw ocsError(httpCode, errorMsg, parsed.statuscode, provisioningAction)
       }
       throw ocsError(helperResult.statusCode >= 500 ? 500 : helperResult.statusCode, helperResult.statusMessage || `HTTP ${helperResult.statusCode}`)
     }
@@ -908,9 +912,10 @@ scimgateway.createUser = async (baseEntity: string, userObj: Record<string, any>
     return null
     
   } catch (err: any) {
-    if (err?.ocsStatuscode === 102) {
-      // Nextcloud OCS 102 "User already exists" - idempotent success for
-      // provisioning retries (IdPs re-send creates)
+    // OCS 102 "User already exists" (createUser action) - idempotent success
+    // for provisioning retries (IdPs re-send creates). The action check keeps
+    // the same raw code from other actions from being swallowed.
+    if (err?.ocsStatuscode === 102 && err?.provisioningAction === 'createUser') {
       scimgateway.logWarn(baseEntity, `${action}: user ${userid} already exists, treating as success`)
       return null
     }
@@ -1145,8 +1150,14 @@ scimgateway.createGroup = async (baseEntity: string, groupObj: Record<string, an
     const body = { groupid: groupId }
     await ncRequest(baseEntity, 'POST', '/groups', body, "createGroup", ctx)
 
-    // Modify group name
-    scimgateway.modifyGroup(baseEntity, groupId, {displayName: displayName}, ctx)
+    // Set the display name (Nextcloud stores it next to the gid). The group
+    // exists at this point, so a failed rename must not fail the create -
+    // ncGroupToScim falls back to the gid as displayName.
+    try {
+      await scimgateway.modifyGroup(baseEntity, groupId, { displayName: displayName }, ctx)
+    } catch (renameErr: any) {
+      scimgateway.logWarn(baseEntity, `${action}: setting displayName on group ${groupId} failed: ${renameErr.message}`)
+    }
     
     // Add members if provided
     if (groupObj.members && Array.isArray(groupObj.members)) {
@@ -1161,8 +1172,11 @@ scimgateway.createGroup = async (baseEntity: string, groupObj: Record<string, an
     return {id: groupId}
     
   } catch (err: any) {
-    if (err?.ocsStatuscode === 102) {
-      // Nextcloud OCS 102 "group exists" - idempotent success for provisioning retries
+    // OCS 102 "group exists" (createGroup action) - idempotent success for
+    // provisioning retries. The action check is essential: addUserToGroup
+    // uses the same raw code 102 for "group does not exist", which must
+    // surface as an error instead of being swallowed here.
+    if (err?.ocsStatuscode === 102 && err?.provisioningAction === 'createGroup') {
       scimgateway.logWarn(baseEntity, `${action}: group ${groupId} already exists, treating as success`)
       return null
     }

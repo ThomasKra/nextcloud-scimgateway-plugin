@@ -1,0 +1,23 @@
+# Example docker-compose for nextcloud-scimgateway-plugin.
+#
+# Secrets and the Nextcloud baseUrl are passed as environment variables and
+# read by the gateway through "process.env.*" references in
+# config/plugin-nextcloud.json. Copy .env.example to .env and adjust it
+# before starting.
+#
+# Usage (from the docker folder):
+#   cp .env.example .env   # then edit
+#   docker compose up -d
+
+services:
+  scimgateway:
+    image: ghcr.io/thomaskra/nextcloud-scimgateway-plugin:latest
+    container_name: nextcloud-scimgateway
+    ports:
+      - "8887:8887"
+    env_file:
+      - .env
+    volumes:
+      - ../config:/home/scimgateway/config:rw
+    restart: on-failure:3
+    init: true

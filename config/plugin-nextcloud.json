@@ -12,8 +12,8 @@
     },
     "log": {
       "loglevel": {
-        "file": "debug",
-        "console": "debug"
+        "file": "process.env.SCIMGATEWAY_LOGLEVEL",
+        "console": "process.env.SCIMGATEWAY_LOGLEVEL"
       },
       "logDirectory": null,
       "customMasking": null,
@@ -24,15 +24,15 @@
     "auth": {
       "basic": [
         {
-          "username": "gwadmin",
-          "password": "password",
+          "username": null,
+          "password": null,
           "readOnly": false,
           "baseEntities": []
         }
       ],
       "bearerToken": [
         {
-          "token": null,
+          "token": "process.env.SCIMGATEWAY_BEARER_TOKEN",
           "readOnly": false,
           "baseEntities": []
         }
@@ -105,13 +105,13 @@
         "scimVersion": "2.0",
         "connection": {
           "baseUrls": [
-            "https://nextcloud.example.com"
+            "process.env.NEXTCLOUD_BASE_URL"
           ],
           "auth": {
             "type": "basic",
             "options": {
-              "username": "ncadmin",
-              "password": "app-token-here"
+              "username": "process.env.NEXTCLOUD_ADMIN_USERNAME",
+              "password": "process.env.NEXTCLOUD_APP_TOKEN"
             }
           },
           "options": {

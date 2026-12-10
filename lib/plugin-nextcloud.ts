@@ -1237,13 +1237,3 @@ scimgateway.modifyGroup = async (baseEntity: string, id: string, attrObj: Record
     throw new Error(`${action} error: ${err.message}`)
   }
 }
-
-// =================================================================================
-// Cleanup on exit
-// =================================================================================
-process.on('SIGTERM', () => {
-  scimgateway.logInfo('undefined', 'received SIGTERM, shutting down gracefully')
-})
-process.on('SIGINT', () => {
-  scimgateway.logInfo('undefined', 'received SIGINT, shutting down gracefully')
-})

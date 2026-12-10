@@ -38,15 +38,10 @@ type ProvisioningAction =
   | "deleteUser"
   | "addUserToGroup"
   | "removeUserFromGroup"
-  | "promoteUserToSubadmin"
-  | "demoteUserFromSubadmin"
-  | "getUserSubadminGroups"
-  | "resendWelcomeEmail"
   | "getGroup"
   | "createGroup"
   | "editGroup"
-  | "deleteGroup"
-  | "getGroupSubadmins";
+  | "deleteGroup";
 
 const PROVISIONING_STATUS_MESSAGES: Record<
   ProvisioningAction,
@@ -104,28 +99,6 @@ const PROVISIONING_STATUS_MESSAGES: Record<
     104: "insufficient privileges",
     105: "failed to remove user from group",
   },
-  promoteUserToSubadmin: {
-    100: "successful",
-    101: "user does not exist",
-    102: "group does not exist",
-    103: "unknown failure",
-  },
-  demoteUserFromSubadmin: {
-    100: "successful",
-    101: "user does not exist",
-    102: "user is not a subadmin of the group / group does not exist",
-    103: "unknown failure",
-  },
-  getUserSubadminGroups: {
-    100: "successful",
-    101: "user does not exist",
-    102: "unknown failure",
-  },
-  resendWelcomeEmail: {
-    100: "successful",
-    101: "email address not available",
-    102: "sending email failed",
-  },
   getGroup: {
     100: "successful"
   },
@@ -143,11 +116,6 @@ const PROVISIONING_STATUS_MESSAGES: Record<
     100: "successful",
     101: "group does not exist",
     102: "failed to delete group",
-  },
-  getGroupSubadmins: {
-    100: "successful",
-    101: "group does not exist",
-    102: "unknown failure",
   },
 };
 
@@ -223,6 +191,17 @@ function ocsError(httpCode: number, message: string, ocsStatuscode?: number, pro
   return err
 }
 
+// Classify, log and build an error from parsed OCS response meta. Shared by
+// both failure paths in ncRequest: HTTP 200 with a failure meta, and HTTP > 399
+// where HelperRest's JSON error carried the OCS XML body.
+function ocsMetaError(baseEntity: string, action: string, provisioningAction: ProvisioningAction, parsed: { status: string; statuscode: number; message: string | null }): Error {
+  const httpCode = ocsErrorHttpCode(provisioningAction, parsed.statuscode, parsed.message)
+  const statusHint = getProvisioningStatusMessage(provisioningAction, parsed.statuscode, '')
+  const errorMsg = parsed.message || `OCS error: ${parsed.status} (${parsed.statuscode})` + (statusHint ? ` -- ${statusHint}` : '')
+  scimgateway.logError(baseEntity, `${action} OCS error: ${errorMsg}`)
+  return ocsError(httpCode, errorMsg, parsed.statuscode, provisioningAction)
+}
+
 /**
  * Parse OCS XML response to JSON
  * Nextcloud OCS responses are in XML format.
@@ -269,8 +248,8 @@ function parseOcsResponse(xmlString: string): { status: string; statuscode: numb
             result.data.users = users
           }
         } else if (data.users.id) {
-          // Single user with id as direct child
-          result.data.users = [data.users.id]
+          // Single user with id as direct child (also handles multiple children)
+          result.data.users = elementList(data.users.id)
         }
       }
       
@@ -315,8 +294,9 @@ function parseOcsResponse(xmlString: string): { status: string; statuscode: numb
       scimgateway.logDebug('parseOcsResponse', `Parsed result: ${JSON.stringify(result)}`)
     }
   } catch (err: any) {
-    scimgateway.logWarn('parseOcsResponse', `Failed to parse XML, falling back to regex: ${err.message}`)
-    // Fallback to regex parsing if XML library fails
+    // Malformed XML (e.g. an HTML error page) - report the failure via the
+    // result object; callers throw a classified error for it
+    scimgateway.logWarn('parseOcsResponse', `Failed to parse XML: ${err.message}`)
     result.status = 'error'
     result.statuscode = 0
     result.message = err.message
@@ -393,14 +373,11 @@ async function ncRequest(
       throw new Error(`No authentication configured for Nextcloud API. Please configure basic auth with username and app-token.`)
     }
     
-    // Build full URL - baseUrl is now clean (without OCS path), path starts with /
-    const baseUrl = getBaseUrl(baseEntity)
-    
-    // Build full URL - baseUrl is clean (without OCS path), path starts with /
-    let fullUrl = baseUrl + 'ocs/v1.php/cloud' + path
-    
+    // Build full URL - getBaseUrl returns a clean base (without OCS path), path starts with /
+    const fullUrl = getBaseUrl(baseEntity) + 'ocs/v1.php/cloud' + path
+
     // Build headers - OCS-APIRequest is MANDATORY for all Nextcloud OCS requests
-    let headers: Record<string, string> = {
+    const headers: Record<string, string> = {
       'OCS-APIRequest': 'true',
       'Accept': 'application/xml',
     }
@@ -437,7 +414,7 @@ async function ncRequest(
     }
 
     // Build request options for helper.doRequest
-    let options: Record<string, any> = {
+    const options: Record<string, any> = {
       ...connection.options,
     }
     options.headers = headers
@@ -470,11 +447,7 @@ async function ncRequest(
           // Note: OCS 101 is a failure for most actions (e.g. deleteGroup missing),
           // which the old carve-out silently swallowed.
           if (response.statusCode >= 400 || (parsed.status !== 'ok' && parsed.statuscode !== 100)) {
-            const httpCode = ocsErrorHttpCode(provisioningAction, parsed.statuscode, parsed.message)
-            const statusHint = getProvisioningStatusMessage(provisioningAction, parsed.statuscode, '')
-            const errorMsg = parsed.message || `OCS error: ${parsed.status} (${parsed.statuscode})` + (statusHint ? ` -- ${statusHint}` : '')
-            scimgateway.logError(baseEntity, `${action} OCS error: ${errorMsg}`)
-            throw ocsError(httpCode, errorMsg, parsed.statuscode, provisioningAction)
+            throw ocsMetaError(baseEntity, action, provisioningAction, parsed)
           }
           
           scimgateway.logDebug(baseEntity, `parsed response: ${JSON.stringify(parsed)}`)
@@ -512,10 +485,7 @@ async function ncRequest(
       const xml = typeof helperResult.body === 'string' && (helperResult.body.includes('<?xml') || helperResult.body.includes('<ocs>')) ? helperResult.body : null
       if (xml) {
         const parsed = parseOcsResponse(xml)
-        const httpCode = ocsErrorHttpCode(provisioningAction, parsed.statuscode, parsed.message)
-        const statusHint = getProvisioningStatusMessage(provisioningAction, parsed.statuscode, '')
-        const errorMsg = parsed.message || `OCS error: ${parsed.status} (${parsed.statuscode})` + (statusHint ? ` -- ${statusHint}` : '')
-        throw ocsError(httpCode, errorMsg, parsed.statuscode, provisioningAction)
+        throw ocsMetaError(baseEntity, action, provisioningAction, parsed)
       }
       throw ocsError(helperResult.statusCode >= 500 ? 500 : helperResult.statusCode, helperResult.statusMessage || `HTTP ${helperResult.statusCode}`)
     }
@@ -926,9 +896,10 @@ scimgateway.createUser = async (baseEntity: string, userObj: Record<string, any>
     // interfere with login.
     body.email = ncUser.email || `${ncUser.userid}@scim-provisioning.invalid`
     
-    // Add groups if provided
+    // Add groups if provided. Nextcloud takes a comma-separated list in the
+    // groups form field; a group name containing a comma would be split.
     if (ncUser.groups && ncUser.groups.length > 0) {
-      body.groups = ncUser.groups
+      body.groups = ncUser.groups.join(',')
     }
     
     scimgateway.logDebug(baseEntity, `${action}: creating user with body=${JSON.stringify(body)}`)
@@ -962,7 +933,7 @@ scimgateway.deleteUser = async (baseEntity: string, id: string,  ctx: undefined 
     // This prevents data loss and allows for user reactivation
     // Nextcloud OCS API: PUT /ocs/v1.php/cloud/users/{userid} with enabled=false
     
-    await ncRequest(baseEntity, 'PUT', `/users/${encodeURIComponent(id)}/disable`, {}, "disableUser", ctx)
+    await ncRequest(baseEntity, 'PUT', `/users/${encodeURIComponent(id)}/disable`, null, "disableUser", ctx)
     
     scimgateway.logInfo(baseEntity, `${action}: successfully DEACTIVATED (not deleted) user ${id}`)
     return null
@@ -1017,7 +988,7 @@ scimgateway.modifyUser = async (baseEntity: string, id: string, attrObj: Record<
       // Nextcloud uses key/value pairs for user attribute updates
       for (const [key, value] of Object.entries(ncUpdates)) {
         const body = { key, value: String(value) }
-        const ret = await ncRequest(baseEntity, 'PUT', `/users/${encodeURIComponent(id)}`, body, "editUser", ctx)
+        await ncRequest(baseEntity, 'PUT', `/users/${encodeURIComponent(id)}`, body, "editUser", ctx)
       }
     }
     
@@ -1241,20 +1212,23 @@ scimgateway.modifyGroup = async (baseEntity: string, id: string, attrObj: Record
   scimgateway.logDebug(baseEntity, `handling ${action} id=${id} attrObj=${JSON.stringify(attrObj)} passThrough=${ctx ? 'true' : 'false'}`)
 
   try {
-    // Check if id is a UUID:
-    const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id)
-    // Handle displayName change
-    if (!attrObj.displayName || !isUUID) {
-      // Nextcloud doesn't support renaming groups via API in all versions
-      // We need to create a new group and move members
-      // This is complex and may not be supported - we'll skip for now
-      scimgateway.logWarn(baseEntity, `${action}: renaming groups is not supported for non UUIDs or when no displayName is given. ID: ${id} displayName: ${attrObj.displayName}`)
-    }
-    else
-    {
-      await ncRequest(baseEntity, 'PUT', `/groups/${encodeURIComponent(id)}`, {
-        key: 'displayname', value: attrObj.displayName
-      }, "editGroup", ctx)
+    // Handle displayName change (member-only PATCHes must not trigger the
+    // rename warning)
+    if (attrObj.displayName !== undefined) {
+      // Check if id is a UUID:
+      const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id)
+      if (!isUUID) {
+        // Nextcloud doesn't support renaming groups via API in all versions
+        // We need to create a new group and move members
+        // This is complex and may not be supported - we'll skip for now
+        scimgateway.logWarn(baseEntity, `${action}: renaming groups is not supported for non UUIDs. ID: ${id} displayName: ${attrObj.displayName}`)
+      }
+      else
+      {
+        await ncRequest(baseEntity, 'PUT', `/groups/${encodeURIComponent(id)}`, {
+          key: 'displayname', value: attrObj.displayName
+        }, "editGroup", ctx)
+      }
     }
     // Handle members
     if (attrObj.members && Array.isArray(attrObj.members)) {

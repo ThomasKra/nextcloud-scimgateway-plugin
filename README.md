@@ -5,7 +5,7 @@
 [![latest release](https://img.shields.io/github/v/release/ThomasKra/nextcloud-scimgateway-plugin?style=flat-square&label=release)](https://github.com/ThomasKra/nextcloud-scimgateway-plugin/releases)
 [![docker image](https://img.shields.io/badge/ghcr.io-thomaskra%2Fnextcloud--scimgateway--plugin-2496ED?logo=github&style=flat-square)](https://github.com/ThomasKra/nextcloud-scimgateway-plugin/pkgs/container/nextcloud-scimgateway-plugin)
 
-A [SCIM Gateway](https://github.com/JarleElshaug/scimgateway) plugin that provisions
+A [SCIM Gateway](https://github.com/jelhub/scimgateway) plugin that provisions
 users and groups to **Nextcloud** (v29–v36) through the OCS Provisioning API v1.
 
 It is designed for setups where login is handled by the Nextcloud
